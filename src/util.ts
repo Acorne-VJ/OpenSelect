@@ -1,4 +1,6 @@
-import { chmodSync, existsSync, mkdirSync, renameSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, renameSync } from "node:fs";
+import { open, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export const HOME = process.env.HOME ?? "/";
@@ -18,10 +20,44 @@ export async function readJson<T>(path: string, fallback: T): Promise<T> {
 
 export async function writeFileAtomic(path: string, content: string, mode = 0o600): Promise<void> {
   ensureDir(dirname(path));
-  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-  await Bun.write(tmp, content);
-  chmodSync(tmp, mode);
-  renameSync(tmp, path);
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${randomUUID()}`;
+  const file = await open(tmp, "wx", 0o600);
+  let failed = false;
+  let failure: unknown;
+  try {
+    await file.writeFile(content, "utf8");
+    await file.chmod(mode);
+  } catch (error) {
+    failed = true;
+    failure = error;
+  }
+  try {
+    await file.close();
+  } catch (error) {
+    if (!failed) {
+      failed = true;
+      failure = error;
+    }
+  }
+  if (!failed) {
+    try {
+      renameSync(tmp, path);
+      return;
+    } catch (error) {
+      failure = error;
+    }
+  }
+  try {
+    await unlink(tmp);
+  } catch (cleanupError) {
+    const rawCode = (cleanupError as NodeJS.ErrnoException)?.code;
+    const code = typeof rawCode === "string" && /^E[A-Z0-9_]{1,30}$/.test(rawCode) ? rawCode : "UNKNOWN";
+    const detail = Object.assign(new Error(`Temporary file cleanup failed (${code})`), { code, path: tmp });
+    throw new AggregateError([failure, detail], "Atomic write failed; temporary file cleanup also failed", {
+      cause: failure,
+    });
+  }
+  throw failure;
 }
 
 export async function writeJson(path: string, obj: unknown, mode = 0o600): Promise<void> {

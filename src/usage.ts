@@ -1,6 +1,9 @@
 import type { Account, AccountUsage, UsageWindow } from "./types";
 import type { Runtime } from "./state";
 import { fetchOllamaAccountModels } from "./ollama";
+import { fetchOpenDesignAccountModels } from "./opendesign";
+import { fetchChatGptModelNames, fetchChatGptUsage } from "./chatgpt_auth";
+import { fetchGoogleAccountModels, fetchGoogleAccountUsage } from "./google_api";
 import { isProviderIntegration, providerModelIds, providerUsageUrl } from "./providers";
 
 export type UsageResult = { ok: true; usage: AccountUsage } | { ok: false; status: number; error: string };
@@ -181,6 +184,12 @@ function noQuotaUsage(accountId: string): AccountUsage {
 }
 
 async function fetchProviderUsage(account: Account): Promise<UsageResult> {
+  if (account.integration === "chatgpt") return fetchChatGptUsage(account);
+  if (account.integration === "google-api") return fetchGoogleAccountUsage(account);
+  // OpenDesign 暂未接入套餐用量查询，不能将占位零值作为真实采集结果。
+  if (account.integration === "opendesign") {
+    return { ok: false, status: 0, error: "OpenDesign 此接入暂未支持套餐用量查询" };
+  }
   // Command Code Provider 与 Ollama Cloud 没有 5h/周窗口；按量/订阅 credits 由厂商账单结算。
   if (account.integration === "commandcode" || account.integration === "ollama") {
     return { ok: true, usage: noQuotaUsage(account.id) };
@@ -200,7 +209,11 @@ async function fetchProviderUsage(account: Account): Promise<UsageResult> {
     if (account.integration === "zai") {
       const code = Number(j.code);
       if (Number.isFinite(code) && code !== 200) {
-        return { ok: false, status: code === 401 || code === 1004 ? 401 : 0, error: `code=${code} ${String(j.msg ?? "")}` };
+        return {
+          ok: false,
+          status: code === 401 || code === 1004 ? 401 : 0,
+          error: `code=${code} ${String(j.msg ?? "")}`,
+        };
       }
     } else {
       const baseResp = (j.base_resp ?? {}) as { status_code?: number; status_msg?: string };
@@ -229,7 +242,7 @@ export async function fetchAccountUsage(base: string, account: Account): Promise
     });
     if (!res.ok) return { ok: false, status: res.status, error: `HTTP ${res.status}` };
     const j = (await res.json()) as Record<string, unknown>;
-    const u = ((j.usage ?? j) ?? {}) as Record<string, unknown>;
+    const u = (j.usage ?? j ?? {}) as Record<string, unknown>;
     return {
       ok: true,
       usage: {
@@ -250,6 +263,15 @@ export type ModelsResult = { ok: true; ids: string[] } | { ok: false; status: nu
 /** Per-account available model list (upstream reports per-account availability — accounts can differ). */
 export async function fetchAccountModels(base: string, account: Account): Promise<ModelsResult> {
   if (account.integration === "ollama") return fetchOllamaAccountModels(account);
+  if (account.integration === "opendesign") return fetchOpenDesignAccountModels(account);
+  if (account.integration === "google-api") return fetchGoogleAccountModels(account);
+  if (account.integration === "chatgpt") {
+    try {
+      return { ok: true, ids: (await fetchChatGptModelNames(account)).map((n) => `chatgpt/${n}`) };
+    } catch (e) {
+      return { ok: false, status: 0, error: `ChatGPT 模型列表获取失败：${String(e)}` };
+    }
+  }
   if (isProviderIntegration(account.integration)) {
     return { ok: true, ids: providerModelIds(account.integration) };
   }

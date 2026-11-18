@@ -6,20 +6,39 @@
  * - cacheRead：命中缓存的输入 token
  * - cacheWrite：写入缓存的输入 token（Anthropic）
  * - output：输出 token
- * - total = input + cacheRead + cacheWrite + output
+ * - total：Google 取上游 totalTokenCount（可能含 thought/tool-use）；其他协议按已有口径合计
+ * - Google 未报告的数值为 null，不以 0 或推算值冒充
  */
+import type { SseStructureObserver } from "./sse_structure";
+
+export interface GeminiUsageMetadata {
+  promptTokenCount: number | null;
+  cachedContentTokenCount: number | null;
+  candidatesTokenCount: number | null;
+  thoughtsTokenCount: number | null;
+  toolUsePromptTokenCount: number | null;
+  totalTokenCount: number | null;
+}
+
+export type GeminiReportedFields = { [K in keyof GeminiUsageMetadata]: boolean };
+
 export interface TokenUsage {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  total: number;
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  total: number | null;
   /** 流式翻译路径的 usage 是本地估算值，不是上游原始 usage。 */
   estimated?: boolean;
   /** Whether the source actually reported a cache-read count. */
   cacheReadKnown?: boolean;
   inputKnown?: boolean;
   outputKnown?: boolean;
+  /** Google totals and thinking/tool-prompt tokens are upstream values, not derived sums. */
+  totalKnown?: boolean;
+  geminiUsage?: GeminiUsageMetadata;
+  /** Raw fields that survived parsing without numeric coercion or rounding. */
+  geminiReported?: GeminiReportedFields;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -64,9 +83,47 @@ export function parseTokenUsage(value: unknown): TokenUsage | null {
   if (!usage) return null;
 
   const root = asRecord(value) ?? {};
+  const google = asRecord(root.usageMetadata);
+  if (google) {
+    const geminiUsage: GeminiUsageMetadata = {
+      promptTokenCount: num(google.promptTokenCount),
+      cachedContentTokenCount: num(google.cachedContentTokenCount),
+      candidatesTokenCount: num(google.candidatesTokenCount),
+      thoughtsTokenCount: num(google.thoughtsTokenCount),
+      toolUsePromptTokenCount: num(google.toolUsePromptTokenCount),
+      totalTokenCount: num(google.totalTokenCount),
+    };
+    if (Object.values(geminiUsage).every((count) => count == null)) return null;
+    const exactCount = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    const geminiReported: GeminiReportedFields = {
+      promptTokenCount: exactCount(google.promptTokenCount),
+      cachedContentTokenCount: exactCount(google.cachedContentTokenCount),
+      candidatesTokenCount: exactCount(google.candidatesTokenCount),
+      thoughtsTokenCount: exactCount(google.thoughtsTokenCount),
+      toolUsePromptTokenCount: exactCount(google.toolUsePromptTokenCount),
+      totalTokenCount: exactCount(google.totalTokenCount),
+    };
+    const prompt = geminiUsage.promptTokenCount;
+    const cached = geminiUsage.cachedContentTokenCount;
+    const output = geminiUsage.candidatesTokenCount;
+    const inputKnown = prompt != null && cached != null && cached <= prompt;
+    return {
+      input: inputKnown ? prompt - cached : null,
+      output,
+      cacheRead: cached,
+      cacheWrite: null,
+      total: geminiUsage.totalTokenCount,
+      estimated: false,
+      cacheReadKnown: cached != null,
+      inputKnown,
+      outputKnown: output != null,
+      totalKnown: geminiUsage.totalTokenCount != null,
+      geminiUsage,
+      geminiReported,
+    };
+  }
   const details = asRecord(usage.prompt_tokens_details) ?? asRecord(usage.input_tokens_details) ?? {};
-  const anthropicStyle =
-    usage.cache_read_input_tokens != null || usage.cache_creation_input_tokens != null;
+  const anthropicStyle = usage.cache_read_input_tokens != null || usage.cache_creation_input_tokens != null;
 
   const rawInput = firstNum(
     usage.input_tokens,
@@ -100,18 +157,29 @@ export function parseTokenUsage(value: unknown): TokenUsage | null {
     : Math.max(0, (rawInput ?? Math.max(0, (reportedTotal ?? 0) - output)) - cacheRead);
   const total = input + cacheRead + cacheWrite + output;
   if (total <= 0 && rawInput == null && rawOutput == null) return null;
-  return { input, output, cacheRead, cacheWrite, total, estimated: false, cacheReadKnown: reportedCacheRead != null,
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    total,
+    estimated: false,
+    cacheReadKnown: reportedCacheRead != null,
     inputKnown: rawInput != null || (reportedTotal != null && rawOutput != null),
-    outputKnown: rawOutput != null || (reportedTotal != null && rawInput != null) };
+    outputKnown: rawOutput != null || (reportedTotal != null && rawInput != null),
+  };
 }
 
 export function mergeTokenUsage(a: TokenUsage | null, b: TokenUsage | null): TokenUsage | null {
   if (!a) return b;
   if (!b) return a;
-  const input = Math.max(a.input, b.input);
-  const output = Math.max(a.output, b.output);
-  const cacheRead = Math.max(a.cacheRead, b.cacheRead);
-  const cacheWrite = Math.max(a.cacheWrite, b.cacheWrite);
+  // Google emits usage snapshots; a later one replaces the previous snapshot.
+  if (b.geminiUsage) return b;
+  if (a.geminiUsage) return a;
+  const input = Math.max(a.input ?? 0, b.input ?? 0);
+  const output = Math.max(a.output ?? 0, b.output ?? 0);
+  const cacheRead = Math.max(a.cacheRead ?? 0, b.cacheRead ?? 0);
+  const cacheWrite = Math.max(a.cacheWrite ?? 0, b.cacheWrite ?? 0);
   return {
     input,
     output,
@@ -147,12 +215,24 @@ export function hasGeneratedContent(event: any): boolean {
   if (["text_delta", "thinking_delta", "input_json_delta"].includes(delta?.type)) {
     return nonempty(delta.text) || nonempty(delta.thinking) || nonempty(delta.partial_json);
   }
-  if (typeof event?.type === "string" && /(?:output_text|reasoning_summary_text|function_call_arguments)\.delta$/.test(event.type)) return nonempty(delta);
-  return Array.isArray(event?.choices) && event.choices.some((c: any) =>
-    nonempty(c.delta?.content) || nonempty(c.delta?.reasoning_content) ||
-    c.delta?.tool_calls?.some((t: any) => nonempty(t.function?.arguments))) ||
-    Array.isArray(event?.candidates) && event.candidates.some((c: any) => c.content?.parts?.some((p: any) => nonempty(p.text) || p.functionCall)) ||
-    event?.done === false && (nonempty(event.message?.content) || nonempty(event.message?.thinking) || nonempty(event.response));
+  if (
+    typeof event?.type === "string" &&
+    /(?:output_text|reasoning_summary_text|function_call_arguments)\.delta$/.test(event.type)
+  )
+    return nonempty(delta);
+  return (
+    (Array.isArray(event?.choices) &&
+      event.choices.some(
+        (c: any) =>
+          nonempty(c.delta?.content) ||
+          nonempty(c.delta?.reasoning_content) ||
+          c.delta?.tool_calls?.some((t: any) => nonempty(t.function?.arguments)),
+      )) ||
+    (Array.isArray(event?.candidates) &&
+      event.candidates.some((c: any) => c.content?.parts?.some((p: any) => nonempty(p.text) || p.functionCall))) ||
+    (event?.done === false &&
+      (nonempty(event.message?.content) || nonempty(event.message?.thinking) || nonempty(event.response)))
+  );
 }
 
 export function tapUsageStream(
@@ -162,6 +242,7 @@ export function tapUsageStream(
   onComplete?: () => void,
   onContentTiming?: (first: number, last: number) => void,
   onStreamError?: () => void,
+  structureObserver?: SseStructureObserver,
 ): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder();
   const reader = source.getReader();
@@ -184,13 +265,20 @@ export function tapUsageStream(
           firstContent ??= now;
           lastContent = now;
         }
-      } catch { /* metadata, DONE, or malformed event */ }
+      } catch {
+        /* metadata, DONE, or malformed event */
+      }
     }
   };
 
   const flush = (): void => {
     if (finished) return;
     finished = true;
+    try {
+      structureObserver?.finish();
+    } catch {
+      /* diagnostics are non-blocking */
+    }
     if (buffer) feed(buffer);
     if (!usage && raw.trim().startsWith("{")) {
       try {
@@ -218,6 +306,11 @@ export function tapUsageStream(
         }
         if (!value || value.byteLength === 0) return;
         controller.enqueue(value);
+        try {
+          structureObserver?.feed(value);
+        } catch {
+          /* diagnostics are non-blocking */
+        }
         const text = decoder.decode(value, { stream: true });
         buffer += text;
         if (raw.length < 2_000_000) raw += text;

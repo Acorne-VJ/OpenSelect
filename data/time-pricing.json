@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "lastVerified": "2026-11-01",
-  "lastRun": "2026-11-01T05:28:57.364Z",
+  "lastVerified": "2026-11-13",
+  "lastRun": "2026-11-13T03:38:07.781Z",
   "base": {
     "name": "DeepSeek 官方 deepseek-flash 非高峰、cache miss、1:1",
     "usdPerMillion": 0.375
@@ -40,7 +40,7 @@
       "note": "非高峰为高峰价 50%；中国法定节假日全天非高峰",
       "source": "https://api-docs.deepseek.com/quick_start/pricing",
       "confidence": "collected",
-      "lastChecked": "2026-11-01T05:28:57.364Z",
+      "lastChecked": "2026-11-13T03:38:07.781Z",
       "quality": 0.9
     },
     {
@@ -65,7 +65,7 @@
       "note": "工作日 12:00–18:00 UTC 高峰；其余时间与周末全天非高峰；credits 按模型 rates 扣减",
       "source": "https://ollama.com/pricing",
       "confidence": "collected",
-      "lastChecked": "2026-11-01T05:28:57.364Z",
+      "lastChecked": "2026-11-13T03:38:07.781Z",
       "quality": 0.9
     },
     {
@@ -90,7 +90,7 @@
       "note": "高峰为周一至周五 14:00–18:00 SGT（UTC+8）；非高峰 credits 50%",
       "source": "https://docs.z.ai/devpack/overview",
       "confidence": "collected",
-      "lastChecked": "2026-11-01T05:28:57.364Z",
+      "lastChecked": "2026-11-13T03:38:07.781Z",
       "quality": 0.84
     },
     {
@@ -103,7 +103,7 @@
       "note": "未发现公开的分时价格；按标准价 / 套餐额度",
       "source": "https://platform.minimax.io/docs/guides/pricing",
       "confidence": "checked",
-      "lastChecked": "2026-11-01T05:28:57.364Z",
+      "lastChecked": "2026-11-13T03:38:07.781Z",
       "quality": 0.82
     },
     {
@@ -116,7 +116,7 @@
       "note": "Provider 按上游原价 / credits，无公开分时折扣",
       "source": "https://commandcode.ai/pricing",
       "confidence": "checked",
-      "lastChecked": "2026-11-01T05:28:57.364Z",
+      "lastChecked": "2026-11-13T03:38:07.781Z",
       "quality": 0.88
     },
     {
@@ -152,7 +152,33 @@
       "note": "仅 DeepSeek V4.1 Flash / V4 Pro 有高峰；周一至周五 01:00–04:00、06:00–10:00 UTC；其他模型无公开分时",
       "source": "https://opencode.ai/docs/go/",
       "confidence": "collected",
-      "lastChecked": "2026-11-01T05:28:57.364Z",
+      "lastChecked": "2026-11-13T03:38:07.781Z",
+      "quality": 0.9
+    },
+    {
+      "id": "opendesign",
+      "name": "OpenDesign Cloud",
+      "timezone": "UTC",
+      "appliesTo": "none",
+      "peak": [],
+      "offPeakDiscount": 1,
+      "note": "Design Plan 7 天窗口（Go 另有 5 小时窗口）；V4.1 Flash 官方 0.5× 扣额度，实测约 1.6×；未公布高峰时段",
+      "source": "https://open-design.ai/zh/model-credits/",
+      "confidence": "checked",
+      "lastChecked": "2026-11-13T03:38:07.781Z",
+      "quality": 0.85
+    },
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT 订阅",
+      "timezone": "UTC",
+      "appliesTo": "none",
+      "peak": [],
+      "offPeakDiscount": 1,
+      "note": "Codex 用量按 5 小时与每周窗口百分比限额（响应头 x-codex-primary/secondary），未公布美元额度与高峰时段",
+      "source": "https://chatgpt.com/pricing",
+      "confidence": "checked",
+      "lastChecked": "2026-11-11T00:00:00.000Z",
       "quality": 0.9
     }
   ],
@@ -310,6 +336,312 @@
       "timeRule": "ollama",
       "source": "https://ollama.com/pricing",
       "timeMode": "credits"
+    },
+    {
+      "id": "opendesign-go",
+      "provider": "opendesign",
+      "name": "OpenDesign Go",
+      "monthlyUsd": 10,
+      "includedUsd": 69,
+      "baseRatio": 0.1449,
+      "timeRule": "none",
+      "source": "https://open-design.ai/zh/model-credits/",
+      "timeMode": "none",
+      "quota": {
+        "windowDays": 7,
+        "windowUsd": 55,
+        "monthlyWindowCapUsd": 220,
+        "walletUsd": 0,
+        "deductRates": {
+          "deepseek-v4.1-flash": 0.5,
+          "deepseek-v4.1-flash-eco": 0.27
+        },
+        "defaultDeductRate": 1,
+        "measuredCreditsPerUsd": 1.6,
+        "prices": {
+          "deepseek-v4.1-flash": {
+            "input": 0.3,
+            "output": 1.2,
+            "cacheRead": 0.006
+          },
+          "deepseek-v4.1-flash-eco": {
+            "input": 0.3,
+            "output": 1.2,
+            "cacheRead": 0.006
+          },
+          "deepseek-v4-flash": {
+            "input": 0.44,
+            "output": 1.32,
+            "cacheRead": 0.014
+          },
+          "deepseek-v4-pro": {
+            "input": 1.32,
+            "output": 3.96,
+            "cacheRead": 0.044
+          },
+          "minimax-m3.1-flash": {
+            "input": 0.15,
+            "output": 0.6,
+            "cacheRead": 0.015
+          },
+          "glm-5.3-flash": {
+            "input": 0.075,
+            "output": 0.25,
+            "cacheRead": 0.015
+          },
+          "mimo-v2.6-flash": {
+            "input": 0.14,
+            "output": 0.28,
+            "cacheRead": 0.0028
+          },
+          "mimo-v2.6-pro": {
+            "input": 0.435,
+            "output": 0.87,
+            "cacheRead": 0.0036
+          },
+          "kimi-k2.7-code": {
+            "input": 0.95,
+            "output": 4,
+            "cacheRead": 0.19
+          }
+        },
+        "note": "额度按 OpenDesign 单价计；includedUsd 为实测折合 DeepSeek 官方非高峰价的月用量（OpenDesign 的 V4.1 Flash 单价是 DeepSeek 官方的 2 倍）"
+      }
+    },
+    {
+      "id": "opendesign-plus",
+      "provider": "opendesign",
+      "name": "OpenDesign Go Plus",
+      "monthlyUsd": 20,
+      "includedUsd": 97,
+      "baseRatio": 0.2062,
+      "timeRule": "none",
+      "source": "https://open-design.ai/zh/model-credits/",
+      "timeMode": "none",
+      "quota": {
+        "windowDays": 7,
+        "windowUsd": 74,
+        "monthlyWindowCapUsd": 290,
+        "walletUsd": 20,
+        "deductRates": {
+          "deepseek-v4.1-flash": 0.5,
+          "deepseek-v4.1-flash-eco": 0.27
+        },
+        "defaultDeductRate": 1,
+        "measuredCreditsPerUsd": 1.6,
+        "prices": {
+          "deepseek-v4.1-flash": {
+            "input": 0.3,
+            "output": 1.2,
+            "cacheRead": 0.006
+          },
+          "deepseek-v4.1-flash-eco": {
+            "input": 0.3,
+            "output": 1.2,
+            "cacheRead": 0.006
+          },
+          "deepseek-v4-flash": {
+            "input": 0.44,
+            "output": 1.32,
+            "cacheRead": 0.014
+          },
+          "deepseek-v4-pro": {
+            "input": 1.32,
+            "output": 3.96,
+            "cacheRead": 0.044
+          },
+          "minimax-m3.1-flash": {
+            "input": 0.15,
+            "output": 0.6,
+            "cacheRead": 0.015
+          },
+          "glm-5.3-flash": {
+            "input": 0.075,
+            "output": 0.25,
+            "cacheRead": 0.015
+          },
+          "mimo-v2.6-flash": {
+            "input": 0.14,
+            "output": 0.28,
+            "cacheRead": 0.0028
+          },
+          "mimo-v2.6-pro": {
+            "input": 0.435,
+            "output": 0.87,
+            "cacheRead": 0.0036
+          },
+          "kimi-k2.7-code": {
+            "input": 0.95,
+            "output": 4,
+            "cacheRead": 0.19
+          }
+        },
+        "note": "额度按 OpenDesign 单价计；includedUsd 为实测折合 DeepSeek 官方非高峰价的月用量（OpenDesign 的 V4.1 Flash 单价是 DeepSeek 官方的 2 倍）"
+      }
+    },
+    {
+      "id": "opendesign-pro",
+      "provider": "opendesign",
+      "name": "OpenDesign Go Pro",
+      "monthlyUsd": 100,
+      "includedUsd": 150,
+      "baseRatio": 0.6667,
+      "timeRule": "none",
+      "source": "https://open-design.ai/zh/model-credits/",
+      "timeMode": "none",
+      "quota": {
+        "windowDays": 7,
+        "windowUsd": 90,
+        "monthlyWindowCapUsd": 360,
+        "walletUsd": 120,
+        "deductRates": {
+          "deepseek-v4.1-flash": 0.5,
+          "deepseek-v4.1-flash-eco": 0.27
+        },
+        "defaultDeductRate": 1,
+        "measuredCreditsPerUsd": 1.6,
+        "prices": {
+          "deepseek-v4.1-flash": {
+            "input": 0.3,
+            "output": 1.2,
+            "cacheRead": 0.006
+          },
+          "deepseek-v4.1-flash-eco": {
+            "input": 0.3,
+            "output": 1.2,
+            "cacheRead": 0.006
+          },
+          "deepseek-v4-flash": {
+            "input": 0.44,
+            "output": 1.32,
+            "cacheRead": 0.014
+          },
+          "deepseek-v4-pro": {
+            "input": 1.32,
+            "output": 3.96,
+            "cacheRead": 0.044
+          },
+          "minimax-m3.1-flash": {
+            "input": 0.15,
+            "output": 0.6,
+            "cacheRead": 0.015
+          },
+          "glm-5.3-flash": {
+            "input": 0.075,
+            "output": 0.25,
+            "cacheRead": 0.015
+          },
+          "mimo-v2.6-flash": {
+            "input": 0.14,
+            "output": 0.28,
+            "cacheRead": 0.0028
+          },
+          "mimo-v2.6-pro": {
+            "input": 0.435,
+            "output": 0.87,
+            "cacheRead": 0.0036
+          },
+          "kimi-k2.7-code": {
+            "input": 0.95,
+            "output": 4,
+            "cacheRead": 0.19
+          }
+        },
+        "note": "额度按 OpenDesign 单价计；includedUsd 为实测折合 DeepSeek 官方非高峰价的月用量（OpenDesign 的 V4.1 Flash 单价是 DeepSeek 官方的 2 倍）"
+      }
+    },
+    {
+      "id": "opendesign-max",
+      "provider": "opendesign",
+      "name": "OpenDesign Go Max",
+      "monthlyUsd": 200,
+      "includedUsd": 281,
+      "baseRatio": 0.7117,
+      "timeRule": "none",
+      "source": "https://open-design.ai/zh/model-credits/",
+      "timeMode": "none",
+      "quota": {
+        "windowDays": 7,
+        "windowUsd": 150,
+        "monthlyWindowCapUsd": 600,
+        "walletUsd": 300,
+        "deductRates": {
+          "deepseek-v4.1-flash": 0.5,
+          "deepseek-v4.1-flash-eco": 0.27
+        },
+        "defaultDeductRate": 1,
+        "measuredCreditsPerUsd": 1.6,
+        "prices": {
+          "deepseek-v4.1-flash": {
+            "input": 0.3,
+            "output": 1.2,
+            "cacheRead": 0.006
+          },
+          "deepseek-v4.1-flash-eco": {
+            "input": 0.3,
+            "output": 1.2,
+            "cacheRead": 0.006
+          },
+          "deepseek-v4-flash": {
+            "input": 0.44,
+            "output": 1.32,
+            "cacheRead": 0.014
+          },
+          "deepseek-v4-pro": {
+            "input": 1.32,
+            "output": 3.96,
+            "cacheRead": 0.044
+          },
+          "minimax-m3.1-flash": {
+            "input": 0.15,
+            "output": 0.6,
+            "cacheRead": 0.015
+          },
+          "glm-5.3-flash": {
+            "input": 0.075,
+            "output": 0.25,
+            "cacheRead": 0.015
+          },
+          "mimo-v2.6-flash": {
+            "input": 0.14,
+            "output": 0.28,
+            "cacheRead": 0.0028
+          },
+          "mimo-v2.6-pro": {
+            "input": 0.435,
+            "output": 0.87,
+            "cacheRead": 0.0036
+          },
+          "kimi-k2.7-code": {
+            "input": 0.95,
+            "output": 4,
+            "cacheRead": 0.19
+          }
+        },
+        "note": "额度按 OpenDesign 单价计；includedUsd 为实测折合 DeepSeek 官方非高峰价的月用量（OpenDesign 的 V4.1 Flash 单价是 DeepSeek 官方的 2 倍）"
+      }
+    },
+    {
+      "id": "chatgpt-plus",
+      "provider": "chatgpt",
+      "name": "ChatGPT Plus",
+      "monthlyUsd": 20,
+      "includedUsd": null,
+      "baseRatio": null,
+      "timeRule": "none",
+      "source": "https://chatgpt.com/pricing",
+      "timeMode": "none"
+    },
+    {
+      "id": "chatgpt-pro",
+      "provider": "chatgpt",
+      "name": "ChatGPT Pro",
+      "monthlyUsd": 200,
+      "includedUsd": null,
+      "baseRatio": null,
+      "timeRule": "none",
+      "source": "https://chatgpt.com/pricing",
+      "timeMode": "none"
     }
   ],
   "lastErrors": [],

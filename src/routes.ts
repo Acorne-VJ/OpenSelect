@@ -14,6 +14,7 @@ import {
   type TimePricingData,
 } from "./time_pricing";
 import { UI_CSS, navHtml } from "./ui";
+import { ROUTE_OVERVIEW_CSS, ROUTE_OVERVIEW_HTML, ROUTE_OVERVIEW_SCRIPT } from "./route_overview";
 import { codingAutoOrder, type CodingAutoStep } from "./coding_auto";
 import { ROUTE_CAPABILITIES } from "./route_capabilities";
 import { clientModelProfile } from "./client_profile";
@@ -25,6 +26,8 @@ const PROVIDER_INTEGRATION: Record<string, string> = {
   minimax: "minimax",
   commandcode: "commandcode",
   ollama: "ollama",
+  opendesign: "opendesign",
+  chatgpt: "chatgpt",
 };
 
 const INTEGRATION_PROVIDER: Record<string, string> = {
@@ -34,6 +37,8 @@ const INTEGRATION_PROVIDER: Record<string, string> = {
   minimax: "minimax",
   commandcode: "commandcode",
   ollama: "ollama",
+  opendesign: "opendesign",
+  chatgpt: "chatgpt",
 };
 
 const PROVIDER_LABEL: Record<string, string> = {
@@ -43,6 +48,8 @@ const PROVIDER_LABEL: Record<string, string> = {
   minimax: "MiniMax",
   commandcode: "Command Code",
   ollama: "Ollama Cloud",
+  opendesign: "OpenDesign Cloud",
+  chatgpt: "ChatGPT 订阅",
 };
 
 interface AccountRef {
@@ -51,7 +58,10 @@ interface AccountRef {
   pressure: number;
 }
 
-function planMatches(account: { label: string; plan?: string }, plan: PlanTimeRule): boolean {
+export function planMatches(
+  account: { label: string; plan?: string; oauth?: { planType?: string } },
+  plan: PlanTimeRule,
+): boolean {
   if (account.plan) return account.plan === plan.id;
   const label = String(account.label || "").toLowerCase();
   if (plan.provider === "opencode") {
@@ -63,6 +73,12 @@ function planMatches(account: { label: string; plan?: string }, plan: PlanTimeRu
   if (plan.provider === "zai") return label.includes(plan.id.replace("zai-", ""));
   if (plan.provider === "ollama") return label.includes(plan.id.replace("ollama-", ""));
   if (plan.provider === "commandcode") return label.includes(plan.id.replace("commandcode-", ""));
+  if (plan.provider === "opendesign") return label.includes(plan.id.replace("opendesign-", ""));
+  // 未手动设套餐时，用登录时 id_token 里的套餐类型（plus / pro）
+  if (plan.provider === "chatgpt") {
+    const tier = plan.id.replace("chatgpt-", "");
+    return account.oauth?.planType ? account.oauth.planType === tier : label.includes(tier);
+  }
   return false;
 }
 
@@ -106,29 +122,50 @@ function fmtNext(date: Date | null, rule?: ProviderTimeRule): string {
   return rule ? `${fmtInTz(date, rule.timezone)}（${rule.timezone}）` : date.toISOString();
 }
 
-const DEFAULT_SCORING = { pressureWeight: 0.25, latencyWeight: 0.15, qualityWeight: 0.2, reliabilityWeight: 0.15, latencyNormalizeMs: 5000 };
+const DEFAULT_SCORING = {
+  pressureWeight: 0.25,
+  latencyWeight: 0.15,
+  qualityWeight: 0.2,
+  reliabilityWeight: 0.15,
+  latencyNormalizeMs: 5000,
+};
 
 function qualityFor(data: TimePricingData, provider: string): number {
   return ruleById(data, provider)?.quality ?? 0.85;
 }
 
-function latencyFor(map: Map<string, number>, provider: string, normalizeMs: number): { ms: number | null; score: number } {
+function latencyFor(
+  map: Map<string, number>,
+  provider: string,
+  normalizeMs: number,
+): { ms: number | null; score: number } {
   const key = PROVIDER_INTEGRATION[provider] ?? provider;
   const ms = map.get(key) ?? null;
   return { ms, score: ms == null ? 0.5 : Math.min(1, Math.max(0, ms / Math.max(1, normalizeMs))) };
 }
 
-function scoreOf(cost: number, pressure: number, latencyScore: number, quality: number, reliability: number, scoring: typeof DEFAULT_SCORING): number {
-  return cost * (
-    1 +
-    pressure * scoring.pressureWeight +
-    latencyScore * scoring.latencyWeight +
-    (1 - quality) * scoring.qualityWeight +
-    (1 - reliability) * scoring.reliabilityWeight
+function scoreOf(
+  cost: number,
+  pressure: number,
+  latencyScore: number,
+  quality: number,
+  reliability: number,
+  scoring: typeof DEFAULT_SCORING,
+): number {
+  return (
+    cost *
+    (1 +
+      pressure * scoring.pressureWeight +
+      latencyScore * scoring.latencyWeight +
+      (1 - quality) * scoring.qualityWeight +
+      (1 - reliability) * scoring.reliabilityWeight)
   );
 }
 
-function reliabilityFor(map: Map<string, { reliability: number; samples: number }>, provider: string): { reliability: number | null; samples: number } {
+function reliabilityFor(
+  map: Map<string, { reliability: number; samples: number }>,
+  provider: string,
+): { reliability: number | null; samples: number } {
   const key = PROVIDER_INTEGRATION[provider] ?? provider;
   const v = map.get(key);
   return v ? { reliability: v.reliability, samples: v.samples } : { reliability: null, samples: 0 };
@@ -205,7 +242,13 @@ export interface RouteAdvice {
   scoring: ScoringConfig;
   best: RouteCandidate | null;
   preferredAccount: { id: string; label: string } | null;
-  lastRequest: { accountLabel: string | null; requestedModel: string | null; servedModel: string | null; status: number; ts: number } | null;
+  lastRequest: {
+    accountLabel: string | null;
+    requestedModel: string | null;
+    servedModel: string | null;
+    status: number;
+    ts: number;
+  } | null;
   candidates: RouteCandidate[];
   providers: ProviderTimeView[];
   plans: PlanTimeView[];
@@ -266,7 +309,9 @@ function apiCandidate(
     latencyScore: latency.score,
     reliability: rel.reliability,
     samples: rel.samples,
-    score: account ? scoreOf(cost, pressure, latency.score, quality, rel.reliability ?? 0.5, scoring) : Number.POSITIVE_INFINITY,
+    score: account
+      ? scoreOf(cost, pressure, latency.score, quality, rel.reliability ?? 0.5, scoring)
+      : Number.POSITIVE_INFINITY,
     reason:
       opts.note ??
       (kind === "off-peak"
@@ -277,18 +322,22 @@ function apiCandidate(
   };
 }
 
-function planCandidate(rt: Runtime, data: TimePricingData, plan: PlanTimeRule, now: Date, scoring: typeof DEFAULT_SCORING, latencyMap: Map<string, number>, reliabilityMap: Map<string, { reliability: number; samples: number }>): RouteCandidate {
+function planCandidate(
+  rt: Runtime,
+  data: TimePricingData,
+  plan: PlanTimeRule,
+  now: Date,
+  scoring: typeof DEFAULT_SCORING,
+  latencyMap: Map<string, number>,
+  reliabilityMap: Map<string, { reliability: number; samples: number }>,
+): RouteCandidate {
   const rule = plan.timeRule === "none" ? undefined : ruleById(data, plan.timeRule);
   const kind = rule ? windowKind(rule, now) : "flat";
   const mode = plan.timeMode ?? "credits";
   const mult = rule && kind === "off-peak" ? rule.offPeakDiscount : 1;
   const priceMult = rule && kind === "peak" ? 1 / Math.max(0.01, rule.offPeakDiscount) : 1;
   const effectiveRatio =
-    plan.baseRatio == null
-      ? null
-      : mode === "price"
-        ? plan.baseRatio * priceMult
-        : plan.baseRatio * mult;
+    plan.baseRatio == null ? null : mode === "price" ? plan.baseRatio * priceMult : plan.baseRatio * mult;
   const cost = effectiveRatio == null ? Number.POSITIVE_INFINITY : data.base.usdPerMillion * effectiveRatio;
   const account = pickAccount(rt, plan.provider, plan);
   const pressure = account?.pressure ?? 0;
@@ -320,7 +369,10 @@ function planCandidate(rt: Runtime, data: TimePricingData, plan: PlanTimeRule, n
     latencyScore: latency.score,
     reliability: rel.reliability,
     samples: rel.samples,
-    score: account && Number.isFinite(cost) ? scoreOf(cost, pressure, latency.score, quality, rel.reliability ?? 0.5, scoring) : Number.POSITIVE_INFINITY,
+    score:
+      account && Number.isFinite(cost)
+        ? scoreOf(cost, pressure, latency.score, quality, rel.reliability ?? 0.5, scoring)
+        : Number.POSITIVE_INFINITY,
     reason:
       rule && mode === "price"
         ? `套餐额度；当前${windowLabel(rule, now)}，模型单价 ${kind === "peak" ? "翻倍" : "标准"}`
@@ -348,8 +400,38 @@ export async function buildRouteAdvice(rt: Runtime): Promise<RouteAdvice> {
     }
   }
   const candidates: RouteCandidate[] = [
-    apiCandidate(rt, data, { id: "api-deepseek", provider: "deepseek", model: "deepseek-flash", ruleId: "deepseek", offPeakPrice: 0.375, peakPrice: 0.75 }, now, scoring, latencyMap, reliabilityMap),
-    apiCandidate(rt, data, { id: "api-ollama", provider: "ollama", model: "deepseek-v4.1-flash", ruleId: "ollama", offPeakPrice: 0.375, peakPrice: 0.75 }, now, scoring, latencyMap, reliabilityMap),
+    apiCandidate(
+      rt,
+      data,
+      {
+        id: "api-deepseek",
+        provider: "deepseek",
+        model: "deepseek-flash",
+        ruleId: "deepseek",
+        offPeakPrice: 0.375,
+        peakPrice: 0.75,
+      },
+      now,
+      scoring,
+      latencyMap,
+      reliabilityMap,
+    ),
+    apiCandidate(
+      rt,
+      data,
+      {
+        id: "api-ollama",
+        provider: "ollama",
+        model: "deepseek-v4.1-flash",
+        ruleId: "ollama",
+        offPeakPrice: 0.375,
+        peakPrice: 0.75,
+      },
+      now,
+      scoring,
+      latencyMap,
+      reliabilityMap,
+    ),
     ...data.plans.map((p) => planCandidate(rt, data, p, now, scoring, latencyMap, reliabilityMap)),
   ];
 
@@ -378,8 +460,7 @@ export async function buildRouteAdvice(rt: Runtime): Promise<RouteAdvice> {
     const mode = p.timeMode ?? "credits";
     const mult = rule && kind === "off-peak" ? rule.offPeakDiscount : 1;
     const priceMult = rule && kind === "peak" ? 1 / Math.max(0.01, rule.offPeakDiscount) : 1;
-    const effectiveRatio =
-      p.baseRatio == null ? null : mode === "price" ? p.baseRatio * priceMult : p.baseRatio * mult;
+    const effectiveRatio = p.baseRatio == null ? null : mode === "price" ? p.baseRatio * priceMult : p.baseRatio * mult;
     const account = pickAccount(rt, p.provider, p);
     return {
       ...p,
@@ -405,7 +486,8 @@ export async function buildRouteAdvice(rt: Runtime): Promise<RouteAdvice> {
   const forcedHasCostCandidate = forcedProvider
     ? candidates.some((c) => c.provider === forcedProvider && c.available)
     : false;
-  const ranked = candidates.slice()
+  const ranked = candidates
+    .slice()
     .sort((a, b) => (a.available === b.available ? a.score - b.score : a.available ? -1 : 1));
   const best = ranked.find((c) => c.available && (!forcedHasCostCandidate || c.provider === forcedProvider)) ?? null;
   const last = recentRequests(1)[0];
@@ -422,7 +504,15 @@ export async function buildRouteAdvice(rt: Runtime): Promise<RouteAdvice> {
     scoring,
     best,
     preferredAccount: forced ? { id: forced.id, label: forced.label } : null,
-    lastRequest: last ? { accountLabel: lastAccount?.label ?? null, requestedModel: last.model, servedModel: last.servedModel ?? null, status: last.status, ts: last.ts } : null,
+    lastRequest: last
+      ? {
+          accountLabel: lastAccount?.label ?? null,
+          requestedModel: last.model,
+          servedModel: last.servedModel ?? null,
+          status: last.status,
+          ts: last.ts,
+        }
+      : null,
     candidates: ranked,
     providers,
     plans,
@@ -441,6 +531,7 @@ export function routesPage(): string {
 <link rel="icon" href="data:,">
 <title>OpenSelect · 线路优化</title>
 <style>${UI_CSS}</style>
+<style>${ROUTE_OVERVIEW_CSS}</style>
 <style>
   .route-grid { display:grid; grid-template-columns:1.1fr .9fr; gap:14px; }
   .best { padding:20px; }
@@ -470,21 +561,27 @@ export function routesPage(): string {
 ${navHtml("routes")}
 <main>
   <div class="hero">
-    <div><h1>线路优化</h1><p>当前时段 × 套餐额度 × 账号压力 → 最低有效成本线路</p></div>
+    <div><h1 id="s1RoutesTitle">线路</h1><p id="s1RoutesSubtitle">查看最近请求，管理后续请求的线路策略</p></div>
     <div class="statusline" id="hdr">加载中…</div>
   </div>
 
-  <div class="card" id="routeContext" role="status"></div>
+  ${ROUTE_OVERVIEW_HTML}
+  <details class="secondary-disclosure"><summary id="s1PrioritySummary">线路优先级与保存</summary>
+  <p class="muted" id="routeContext" role="status"></p>
   <div class="card" style="margin-top:14px">
     <h2 style="margin-top:0" id="orderTitle"></h2>
     <p class="muted" id="orderHelp"></p>
     <div id="orderRows"></div>
     <div class="fr"><label id="modeLabel">排序模式</label><select id="routeMode"><option value="manual">Manual</option><option value="speed">Speed</option><option value="cost">Reference cost</option><option value="stable">Stability</option></select></div>
     <div class="btnrow"><button type="button" class="btn primary" id="orderSave"></button><span class="msg" id="orderMsg" role="status"></span></div>
+    <details class="secondary-disclosure"><summary id="s1CapabilitiesSummary">能力矩阵（参考信息）</summary>
     <h3 id="capabilityTitle"></h3>
     <p class="muted" id="capabilityHelp"></p>
     <div class="tablewrap"><table><thead id="capabilityHead"></thead><tbody id="capabilityRows"></tbody></table></div>
+    </details>
   </div>
+  </details>
+  <details class="secondary-disclosure"><summary id="s1PreviewSummary">线路预览（只读，非实际请求）</summary>
   <div class="card" style="margin-top:14px">
     <h2 id="previewTitle">线路预览</h2>
     <p class="muted" id="previewHelp"></p>
@@ -496,6 +593,8 @@ ${navHtml("routes")}
       <button class="btn" id="previewRun">预览</button></div>
     <p id="previewResult" role="status"></p><div class="tablewrap"><table><thead id="previewHead"></thead><tbody id="previewRows"></tbody></table></div>
   </div>
+  </details>
+  <details class="secondary-disclosure"><summary id="s1AdvancedSummary">建议、排行与高级信息</summary>
   <div class="card" id="commandCard" style="margin-top:14px">
     <h2 style="margin-top:0" id="commandTitle">客户端启动命令</h2>
     <p class="muted" id="commandHelp"></p>
@@ -560,6 +659,7 @@ ${navHtml("routes")}
       <div class="src" id="collectErrors"></div>
     </div>
   </div>
+  </details>
 
   <footer id="foot"></footer>
 </main>
@@ -568,6 +668,7 @@ function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){retu
 function usd(n){ return n==null||!isFinite(n)?"—":"$"+Number(n).toFixed(4); }
 function num(n){ return (n==null||isNaN(n))?"0":Number(n).toLocaleString("zh-CN"); }
 function pct(n){ return n==null||!isFinite(n)?"—":(n*100).toFixed(1)+"%"; }
+function routePressure(provider,n){ return provider==="opendesign" ? osT("未知（未接入用量）","Unknown (usage not connected)") : pct(n); }
 function fmtT(ts){ if(!ts) return "—"; return new Date(ts).toLocaleString("zh-CN",{hour12:false,month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}); }
 function windowLabel(w){ return w==="peak"?"高峰":w==="off-peak"?"非高峰":"无分时"; }
 function routeText(value){
@@ -584,7 +685,7 @@ function providerName(id, name){
   return id==="deepseek" && name==="DeepSeek 官方" ? osT("DeepSeek 官方","DeepSeek official") : name;
 }
 var orderRows=null, modeInitialized=false;
-var orderLabels={zai:"Z.ai · GLM-5.3-Flash",minimax:"MiniMax · M3.1-Flash",opencode:"OpenCode Go · DeepSeek V4.1 Flash",deepseek:"DeepSeek API · DeepSeek Flash"};
+var orderLabels={zai:"Z.ai · GLM-5.3-Flash",minimax:"MiniMax · M3.1-Flash",opencode:"OpenCode Go · DeepSeek V4.1 Flash",opendesign:"OpenDesign · DeepSeek V4.1 Flash",deepseek:"DeepSeek API · DeepSeek Flash"};
 function renderOrder(){
   document.getElementById("orderTitle").textContent=osT("coding-auto 线路优先级","coding-auto route priority");
   document.getElementById("orderHelp").textContent=osT("手动模式按此顺序尝试；自动模式把此顺序用于同分优先级。额度达到阈值或不可用时回退。至少选择一条，保存后对新请求生效。","Manual mode follows this order; automatic modes use it to break ties. Unavailable routes or accounts at their threshold fall back. Select at least one; saving affects new requests.");
@@ -625,13 +726,12 @@ function render(d){
   document.getElementById("hermesCommand").textContent="hermes-auto() { mkdir -p \\\"$HOME/.config/openselect/hermes\\\" && printf %s '"+hermesConfig+"' > \\\"$HOME/.config/openselect/hermes/config.yaml\\\" && HERMES_HOME=\\\"$HOME/.config/openselect/hermes\\\" hermes --provider custom:openselect --model coding-auto \\\"$@\\\"; }";
   document.getElementById("deepseekCommand").textContent=prefix+"'deepseek-v4.1-flash[1m]'";
   if(!orderRows){var active=d.codingAutoOrder||[]; orderRows=active.map(function(id){return {id:id,enabled:true};}).concat(Object.keys(orderLabels).filter(function(id){return active.indexOf(id)<0;}).map(function(id){return {id:id,enabled:false};})); renderOrder();}
-  var last=d.lastRequest;
-  document.getElementById("routeContext").textContent=osT("请求按已保存的排序模式执行；下方成本排行仅供参考。首选账号：","Requests follow the saved ordering mode; the cost rankings below are advisory. Preferred account: ")+(d.preferredAccount?d.preferredAccount.label:osT("未设置","None"))+osT("。最近一次请求：",". Last request: ")+(last?(last.accountLabel||osT("未落账号","Unassigned"))+" · "+(last.requestedModel||"—")+(last.servedModel && last.servedModel!==last.requestedModel?" → "+last.servedModel:"")+" · HTTP "+last.status+" · "+fmtT(last.ts):osT("暂无","None"));
+  document.getElementById("routeContext").textContent=osT("手动首选账号：","Manual account preference: ")+(d.preferredAccount?d.preferredAccount.label:osT("未设置","None"))+osT("。这是配置，不代表某次请求的实际线路。",". This is configuration, not the route used by a request.");
   var b=d.best;
   if(b){
     document.getElementById("bestName").textContent=providerName(b.provider,b.providerName)+(b.kind==="plan"?" · "+b.name:"");
     document.getElementById("bestPill").textContent=b.kind==="plan"?osT("套餐","Plan"):"API";
-    document.getElementById("bestSub").textContent=routeText(b.window)+" · "+(b.accountLabel||osT("无账号","No account"))+osT(" · 压力 "," · Pressure ")+pct(b.pressure)+osT(" · 质量 "," · Quality ")+pct(b.quality)+osT(" · 延迟 "," · Latency ")+(b.latencyMs==null?osT("无样本","No samples"):Math.round(b.latencyMs)+"ms")+osT(" · 可靠 "," · Reliability ")+(b.reliability==null?osT("无样本","No samples"):pct(b.reliability)+" ("+num(b.samples)+")");
+    document.getElementById("bestSub").textContent=routeText(b.window)+" · "+(b.accountLabel||osT("无账号","No account"))+osT(" · 压力 "," · Pressure ")+routePressure(b.provider,b.pressure)+osT(" · 质量 "," · Quality ")+pct(b.quality)+osT(" · 延迟 "," · Latency ")+(b.latencyMs==null?osT("无样本","No samples"):Math.round(b.latencyMs)+"ms")+osT(" · 可靠 "," · Reliability ")+(b.reliability==null?osT("无样本","No samples"):pct(b.reliability)+" ("+num(b.samples)+")");
     document.getElementById("bestCost").textContent=usd(b.costPerM);
     document.getElementById("bestReason").textContent=routeText(b.reason);
   } else {
@@ -644,13 +744,13 @@ function render(d){
   document.getElementById("windowName").textContent=b?routeText(b.window):"—";
   document.getElementById("windowPill").textContent=osT("建议线路","Suggested route");
   document.getElementById("nextChange").textContent=(d.providers||[]).filter(function(p){return p.nextChange && p.nextChange!=="无分时切换";}).slice(0,2).map(function(p){return providerName(p.id,p.name)+" "+routeText(p.nextChange);}).join(" · ")||osT("无分时切换","No scheduled change");
-  document.getElementById("collectCount").textContent=(d.lastErrors&&d.lastErrors.length)?osT("有错误","Errors"):osT("正常","Healthy");
+  document.getElementById("collectCount").textContent=!d.lastRun?osT("未运行","Not run"):(d.lastErrors&&d.lastErrors.length)?osT("采集有错误","Collection errors"):osT("采集无错误","No collection errors");
   document.getElementById("collectPill").textContent=d.lastRun?osT("已采集","Collected"):osT("未运行","Not run");
   document.getElementById("collectSub").textContent=osT("最近 ","Last run ")+(d.lastRun?fmtT(d.lastRun):osT("未运行","Not run"))+osT(" · 官方核验 "," · Verified ")+d.lastVerified+osT(" · 错误 "," · Errors ")+(d.lastErrors||[]).length;
 
   document.getElementById("candidateRows").innerHTML=(d.candidates||[]).map(function(c,i){
-    var bar=Math.min(100,Math.round((c.pressure||0)*100));
-    return '<tr><td class="rank">'+(i+1)+'</td><td><span class="pill '+(c.kind==="plan"?"ok":"dim")+'">'+(c.kind==="plan"?osT("套餐","Plan"):"API")+'</span></td><td><b>'+esc(providerName(c.provider,c.providerName))+'</b><br><span class="muted">'+esc(c.name)+'</span></td><td>'+esc(routeText(c.window))+'</td><td class="mono '+(c.available?'good':'bad')+'">'+usd(c.costPerM)+'</td><td><div class="bar"><i style="width:'+bar+'%"></i></div><span class="muted">'+pct(c.pressure)+'</span></td><td class="mono">'+pct(c.quality)+' / '+(c.latencyMs==null?"—":Math.round(c.latencyMs)+"ms")+' / '+(c.reliability==null?"—":pct(c.reliability)+" ("+num(c.samples)+")")+'</td><td>'+(c.available?'<span class="good">'+osT('可用','Available')+'</span>':'<span class="bad">'+osT('不可用','Unavailable')+'</span>')+'</td><td class="muted">'+esc(routeText(c.nextChange))+'</td><td class="muted">'+esc(routeText(c.reason))+'</td></tr>';
+    var bar=c.provider==="opendesign" ? '' : '<div class="bar"><i style="width:'+Math.min(100,Math.round((c.pressure||0)*100))+'%"></i></div>';
+    return '<tr><td class="rank">'+(i+1)+'</td><td><span class="pill '+(c.kind==="plan"?"ok":"dim")+'">'+(c.kind==="plan"?osT("套餐","Plan"):"API")+'</span></td><td><b>'+esc(providerName(c.provider,c.providerName))+'</b><br><span class="muted">'+esc(c.name)+'</span></td><td>'+esc(routeText(c.window))+'</td><td class="mono '+(c.available?'good':'bad')+'">'+usd(c.costPerM)+'</td><td>'+bar+'<span class="muted">'+routePressure(c.provider,c.pressure)+'</span></td><td class="mono">'+pct(c.quality)+' / '+(c.latencyMs==null?"—":Math.round(c.latencyMs)+"ms")+' / '+(c.reliability==null?"—":pct(c.reliability)+" ("+num(c.samples)+")")+'</td><td>'+(c.available?'<span class="good">'+osT('可用','Available')+'</span>':'<span class="bad">'+osT('不可用','Unavailable')+'</span>')+'</td><td class="muted">'+esc(routeText(c.nextChange))+'</td><td class="muted">'+esc(routeText(c.reason))+'</td></tr>';
   }).join("")||'<tr><td colspan="10" class="muted">'+osT('暂无候选','No candidates')+'</td></tr>';
 
   document.getElementById("providerRows").innerHTML=(d.providers||[]).map(function(p){
@@ -698,7 +798,7 @@ document.getElementById("previewRun").addEventListener("click",function(){
   var query=new URLSearchParams({thinking:document.getElementById('previewThinking').value,image:document.getElementById('previewImage').value,context:document.getElementById('previewContext').value,client:document.getElementById('previewClient').value,session:document.getElementById('previewSession').value});
   fetch('/api/routes/preview?'+query).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||'Preview failed');return d;});}).then(function(d){
     document.getElementById('previewResult').textContent=osT('当前首条可用线路：','First available route: ')+(d.selectedRoute?orderLabels[d.selectedRoute]:osT('无','None'))+(d.held?osT(' · 防抖保持当前首选',' · Holding current preference'):'');
-    document.getElementById('previewRows').innerHTML=d.rows.map(function(r,i){return '<tr><td>'+(i+1)+'. '+esc(orderLabels[r.route])+'</td><td>'+esc(r.available?osT('可尝试','Eligible'):osT('跳过','Skip'))+'</td><td>'+esc(r.reasons.map(previewReason).join(' / ')||previewReason(r.selectionReason)||osT('无可用账号','No eligible account'))+'</td><td>'+esc(r.accounts.map(function(a){return (a.id===r.selectedAccount?'✓ ':'')+a.label+': '+previewReason(a.reason)+' ('+(a.pressure*100).toFixed(1)+'%)';}).join(' / '))+'</td><td>'+esc(r.score==null?osT('样本不足/未知','Insufficient samples/unknown'):Number(r.score).toFixed(4))+' · '+r.samples+'</td></tr>';}).join('');
+    document.getElementById('previewRows').innerHTML=d.rows.map(function(r,i){return '<tr><td>'+(i+1)+'. '+esc(orderLabels[r.route])+'</td><td>'+esc(r.available?osT('可尝试','Eligible'):osT('跳过','Skip'))+'</td><td>'+esc(r.reasons.map(previewReason).join(' / ')||previewReason(r.selectionReason)||osT('无可用账号','No eligible account'))+'</td><td>'+esc(r.accounts.map(function(a){return (a.id===r.selectedAccount?'✓ ':'')+a.label+': '+previewReason(a.reason)+' ('+routePressure(r.route,a.pressure)+')';}).join(' / '))+'</td><td>'+esc(r.score==null?osT('样本不足/未知','Insufficient samples/unknown'):Number(r.score).toFixed(4))+' · '+r.samples+'</td></tr>';}).join('');
   }).catch(function(e){document.getElementById('previewResult').textContent=e.message;});
 });
 function load(){
@@ -715,6 +815,7 @@ document.getElementById("collectBtn").onclick=function(){
 load();
 setInterval(load,30000);
 </script>
+${ROUTE_OVERVIEW_SCRIPT}
 ${PAGE_LOCALE}
 </body>
 </html>`;

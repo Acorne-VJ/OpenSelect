@@ -113,7 +113,7 @@ function load(){
 function render(){
   var s=state||{};
   var accounts=(s.accounts||[]).filter(function(a){
-    return a.integration==="opencode-go" || a.integration==="zai" || a.integration==="minimax" || a.integration==="deepseek-api" || a.integration==="commandcode" || a.integration==="ollama";
+    return a.integration==="opencode-go" || a.integration==="zai" || a.integration==="minimax" || a.integration==="deepseek-api" || a.integration==="commandcode" || a.integration==="ollama" || a.integration==="opendesign" || a.integration==="chatgpt";
   });
   var cache=s.models||{};
   var cat={}; (s.catalog||[]).forEach(function(m){ cat[m.id]=m; });
@@ -203,7 +203,7 @@ function render(){
     return a.id<b.id?-1:a.id>b.id?1:0;
   });
   document.getElementById("modelRows").innerHTML=rows.map(function(r){
-    var pname=r.provider==="auto"?"Auto":r.provider==="zai"?"Z.ai":r.provider==="minimax"?"MiniMax":r.provider==="deepseek"?"DeepSeek":r.provider==="commandcode"?"Command Code":r.provider==="ollama"?"Ollama":"OpenCode";
+    var pname=r.provider==="auto"?"Auto":r.provider==="zai"?"Z.ai":r.provider==="minimax"?"MiniMax":r.provider==="deepseek"?"DeepSeek":r.provider==="commandcode"?"Command Code":r.provider==="ollama"?"Ollama":r.provider==="opendesign"?"OpenDesign":r.provider==="chatgpt"?"ChatGPT":"OpenCode";
     var missHtml=r.virtual
       ? '<span class="muted">'+osT("虚拟路由","Virtual route")+'</span>'
       : (r.miss.length

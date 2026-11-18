@@ -35,6 +35,27 @@ export interface PlanTimeRule {
   /** price：分时直接作用在模型单价（额度是美元上限）；credits：分时作用在 credits 消耗速度。 */
   timeMode?: "price" | "credits" | "none";
   source: string;
+  /** 窗口额度制订阅（如 OpenDesign）：用于订阅额度对账 */
+  quota?: PlanQuota;
+}
+
+export interface PlanQuota {
+  /** 窗口长度（天），从订阅开始时间起算 */
+  windowDays: number;
+  /** 每个窗口的额度上限（美元额度） */
+  windowUsd: number;
+  /** 每个计费月窗口额度合计上限 */
+  monthlyWindowCapUsd?: number;
+  /** 窗口额度用尽后继续扣的套餐额度（按计费月发放，1× 扣） */
+  walletUsd: number;
+  /** 模型 → 窗口额度扣除倍率 */
+  deductRates: Record<string, number>;
+  defaultDeductRate: number;
+  /** 实测：每 $1 用量（供应商单价）扣多少额度 */
+  measuredCreditsPerUsd?: number;
+  /** 供应商自己的单价（$/百万 Token） */
+  prices: Record<string, { input: number; output: number; cacheRead?: number; cacheWrite?: number }>;
+  note?: string;
 }
 
 export interface ScoringConfig {
@@ -277,6 +298,7 @@ export async function collectTimePricing(): Promise<TimePricingCollectResult> {
   for (const [id, url] of [
     ["minimax", "https://platform.minimax.io/docs/guides/pricing"],
     ["commandcode", "https://commandcode.ai/pricing"],
+    ["opendesign", "https://open-design.ai/pricing/"],
   ] as const) {
     try {
       await fetchText(url);

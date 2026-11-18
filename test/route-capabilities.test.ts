@@ -34,3 +34,10 @@ test("required window is enforced without claiming to count the prompt", () => {
   expect(() => requestRequirements({}, "invalid")).toThrow();
   expect(supportsRequirements(ROUTE_CAPABILITIES.zai, requestRequirements({ thinking: { type: "disabled" } }))).toBe(false);
 });
+
+test("ChatGPT 能力不把低推理冒充关闭，也不声明未核实的上下文窗口", () => {
+  expect(ROUTE_CAPABILITIES.chatgpt.imageSources).toEqual(["base64", "url"]);
+  expect(ROUTE_CAPABILITIES.chatgpt.thinking).toBe(true);
+  expect(ROUTE_CAPABILITIES.chatgpt.thinkingDisabled).toBe(false);
+  expect(ROUTE_CAPABILITIES.chatgpt.contextTokens).toBeNull();
+});

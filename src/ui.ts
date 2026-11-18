@@ -1,10 +1,21 @@
-export type NavKey = "dashboard" | "stats" | "tokens" | "models" | "requests" | "switches" | "routes" | "connect" | "settings";
+export type NavKey =
+  | "dashboard"
+  | "stats"
+  | "tokens"
+  | "models"
+  | "my-models"
+  | "requests"
+  | "switches"
+  | "routes"
+  | "connect"
+  | "settings";
 
 const NAV: Array<{ key: NavKey; href: string; label: string }> = [
   { key: "dashboard", href: "/", label: "仪表盘" },
   { key: "stats", href: "/stats", label: "统计" },
-  { key: "tokens", href: "/tokens", label: "Token 统计" },
+  { key: "tokens", href: "/tokens", label: "💰 账单与 Token" },
   { key: "models", href: "/models", label: "模型" },
+  { key: "my-models", href: "/my-models", label: "我的模型" },
   { key: "requests", href: "/requests", label: "请求日志" },
   { key: "switches", href: "/switches", label: "切换记录" },
   { key: "routes", href: "/routes", label: "线路" },
@@ -13,9 +24,9 @@ const NAV: Array<{ key: NavKey; href: string; label: string }> = [
 ];
 
 export function navHtml(active: NavKey): string {
-  const links = NAV.map(
-    (n) => `<a href="${n.href}"${n.key === active ? ' class="active"' : ""}>${n.label}</a>`,
-  ).join("");
+  const links = NAV.map((n) => `<a href="${n.href}"${n.key === active ? ' class="active"' : ""}>${n.label}</a>`).join(
+    "",
+  );
   return `<header class="top">
   <a class="brand" href="/">Open<span>Select</span></a>
   <nav>${links}</nav>
@@ -30,7 +41,7 @@ document.documentElement.lang = osLang === 'en' ? 'en' : 'zh-CN';
 var osLanguageButton = document.getElementById('languageSwitch');
 osLanguageButton.textContent = osT('English', '中文');
 if (osLang === 'en') {
-  var osNav = {'/':'Dashboard','/stats':'Statistics','/tokens':'Tokens','/models':'Models','/requests':'Requests','/switches':'Switches','/routes':'Routes','/connect':'Connect','/settings':'Settings'};
+  var osNav = {'/':'Dashboard','/stats':'Statistics','/tokens':'Spend & Tokens','/models':'Models','/my-models':'My models','/requests':'Requests','/switches':'Switches','/routes':'Routes','/connect':'Connect','/settings':'Settings'};
   document.querySelectorAll('header.top nav a').forEach(function (a) { a.textContent = osNav[a.getAttribute('href')] || a.textContent; });
   var osBack = document.querySelector('header.top .right a');
   if (osBack) osBack.textContent = 'Back to dashboard';

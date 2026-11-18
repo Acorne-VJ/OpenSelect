@@ -1,37 +1,80 @@
-import { CLIENT_KINDS, CLIENT_LABELS, isClientKind } from "./client";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { isFreeFirstEligible, loadCatalog, resetCatalogCache } from "./catalog";
-import { createBackup, listBackups, pruneBackups, verifyBackupCached, BACKUP_KEEP_DEFAULT } from "./backup";
-import { hasTrustAnchor, publicKeyFingerprint } from "./keys";
-import { clientStats, deleteSession, queryRequests, querySwitches, recentAlerts, recentRequests, recentSwitches, requestTotals, setState, switchSummary, usageHistory } from "./db";
-import { accountPressure, isRateLimited } from "./policy";
-import type { Runtime } from "./state";
-import type { AccountUsage } from "./types";
-import { fetchAccountModels, fetchAccountUsage } from "./usage";
-import { addAccount, BACKUP_DIR, isHhMm, loadConfig, saveConfig, SWITCH_AT_MAX, SWITCH_AT_MIN } from "./config";
-import { maskKey } from "./util";
-import { listZenModels, zenDenyMap, isZenModelId } from "./zen";
-import { proxyBaseURL, unwireGlobal, wireGlobal, wireStatus } from "./wire";
-import { connectKey } from "./opencode";
-import { buildStats, statsPage } from "./stats";
-import { buildTokenStats, tokenStatsPage } from "./token_stats";
-import { buildRouteAdvice, routesPage } from "./routes";
-import { collectTimePricing } from "./time_pricing";
+import { ACCOUNT_LIST_CSS, ACCOUNT_LIST_SCRIPT } from "./account_list";
 import { availabilityPage } from "./availability";
-import { requestsPage, switchesPage } from "./logs";
-import { isProviderIntegration, providerModelIds, PROVIDER_LABELS } from "./providers";
-import { pricingTablesHtml } from "./pricing";
-import { UI_CSS, navHtml } from "./ui";
-import { codingAutoOrder, isCodingAutoOrder } from "./coding_auto";
-import { readTraces } from "./request_trace";
-import { buildRoutingPlan } from "./route_plan";
-import { requestRequirements } from "./route_capabilities";
-import { ROUTING_MODES } from "./coding_auto";
-import { lastBackupRun, recordBackupRun } from "./backup_status";
+import {
+  BACKUP_KEEP_DEFAULT,
+  createBackup,
+  latestBackup,
+  listBackups,
+  pruneBackups,
+  verifyBackupCached,
+  verifyEncryptedBackupRoundTrip,
+} from "./backup";
 import { backupPassphrase } from "./backup_keychain";
-import { verifyEncryptedBackupRoundTrip, latestBackup } from "./backup";
+import { lastBackupRun, recordBackupRun } from "./backup_status";
+import { isFreeFirstEligible, loadCatalog, loadLocalCatalog, resetCatalogCache } from "./catalog";
+import { loginWithBrowser } from "./chatgpt_auth";
+import { CLIENT_KINDS, CLIENT_LABELS, isClientKind } from "./client";
+import { codingAutoOrder, isCodingAutoOrder, ROUTING_MODES } from "./coding_auto";
+import {
+  addAccount,
+  BACKUP_DIR,
+  CONFIG_PATH,
+  ConfigConflict,
+  isHhMm,
+  loadConfig,
+  mutateConfig,
+  SWITCH_AT_MAX,
+  SWITCH_AT_MIN,
+  saveConfig,
+} from "./config";
+import { customModelsPage } from "./custom_models_page";
+import { buildGeminiAutoRoute, buildGptAutoRoute, previewCustomRoute } from "./custom_route_execution";
+import { customRouteBindingKey, validateCustomRoutes } from "./custom_routes";
 import { DASHBOARD_EN, PRICING_EN } from "./dashboard_locale";
+import {
+  clientStats,
+  deleteSession,
+  queryRequests,
+  querySwitches,
+  recentAlerts,
+  recentRequests,
+  recentSwitches,
+  requestTotals,
+  setState,
+  switchSummary,
+  usageHistory,
+} from "./db";
+import { computeGoogleMonthlyUsage } from "./google_api";
+import { hasTrustAnchor, publicKeyFingerprint } from "./keys";
+import { requestsPage, switchesPage } from "./logs";
+import { connectKey } from "./opencode";
+import { accountPressure, isRateLimited } from "./policy";
+import { pricingTablesHtml } from "./pricing";
+import { hasPendingQuotaReset } from "./provider_proxy";
+import { isProviderIntegration, PROVIDER_LABELS, providerIntegration, providerModelIds } from "./providers";
+import { readTraces } from "./request_trace";
+import { requestRequirements } from "./route_capabilities";
+import {
+  ROUTE_OVERVIEW_CSS,
+  ROUTE_OVERVIEW_HTML,
+  ROUTE_OVERVIEW_SCRIPT,
+  requestLogWithTraceStatus,
+} from "./route_overview";
+import { buildRoutingPlan } from "./route_plan";
+import { buildRouteAdvice, routesPage } from "./routes";
+import type { Runtime } from "./state";
+import { buildStats, statsPage } from "./stats";
+import { collectTimePricing } from "./time_pricing";
+import { evaluatePeakArbitrage, resolveTokenOptimizer, scanExpiringAccounts } from "./token_optimizer";
+import { buildTokenStats, tokenDailyCsv, tokenStatsPage } from "./token_stats";
+import type { AccountUsage, CustomRoute } from "./types";
+import { navHtml, UI_CSS } from "./ui";
+import { fetchAccountModels, fetchAccountUsage } from "./usage";
+import { maskKey, writeFileAtomic } from "./util";
+import { proxyBaseURL, unwireGlobal, wireGlobal, wireStatus } from "./wire";
+import { isZenModelId, listZenModels, zenDenyMap } from "./zen";
 
 /** per-account available-model cache (populated on demand via /api/models/refresh) */
 const modelCache = new Map<string, { ts: number; ids: string[] }>();
@@ -39,6 +82,7 @@ const modelCache = new Map<string, { ts: number; ids: string[] }>();
 /** curated integration choices for the add-account form (ids verified against `opencode api GET /api/integration`) */
 const INTEGRATION_OPTIONS = [
   { id: "opencode-go", name: "OpenCode Go（用量监控 + 自动切换）" },
+  { id: "google-api", name: "Google AI Studio 官方（Carbon/Argon/Hydrogen + Ultra 赠金护栏）" },
   { id: "google", name: "Google / Gemini（仅注册凭据）" },
   { id: "opencode", name: "OpenCode Console（仅注册凭据）" },
   { id: "anthropic", name: "Anthropic（仅注册凭据）" },
@@ -50,6 +94,8 @@ const INTEGRATION_OPTIONS = [
   { id: "minimax", name: "MiniMax M Plan（直连 + 5h/周用量）" },
   { id: "commandcode", name: "Command Code Provider（直连 + API Key）" },
   { id: "ollama", name: "Ollama Cloud（API Key）" },
+  { id: "opendesign", name: "OpenDesign Cloud（Anthropic Key）" },
+  { id: "chatgpt", name: "ChatGPT 订阅（浏览器登录）" },
 ];
 
 const HTML = `<!doctype html>
@@ -70,6 +116,9 @@ const HTML = `<!doctype html>
   h2 { font-size: 15px; margin: 28px 0 10px; color: #8b949e; font-weight: 600; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 14px; }
   .grid.accgrid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 12px; }
+  .accgroup { margin: 0 0 18px; }
+  .accgroup-h { display: flex; align-items: baseline; gap: 10px; margin: 0 0 8px; padding-bottom: 6px; border-bottom: 1px solid rgba(139,152,169,.18); font-size: 14px; }
+  .accgroup-h .muted { font-size: 12px; }
   .accfilter { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: -4px 0 10px; }
   .card { background: #161b22; border: 1px solid #21262d; border-radius: 10px; padding: 14px 16px; min-width: 0; }
   .card .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
@@ -159,37 +208,51 @@ const HTML = `<!doctype html>
   .no { color: #484f58; }
 </style>
 <style>${UI_CSS}</style>
+<style>${ACCOUNT_LIST_CSS}</style>
+<style>${ROUTE_OVERVIEW_CSS}</style>
 </head>
 <body>
 ${navHtml("dashboard")}
 <main>
   <div class="hero" data-view="dashboard">
-    <div><h1>控制台</h1><p>本机多账号池 · 自动切换 · 统一出口</p></div>
+    <div><h1>控制台</h1><p>本机多账号池 · 自动切换 · 统一出口 · <a href="/tokens" style="color:#8cc0ff;text-decoration:underline;font-weight:600">💰 查看我的钱去哪了与浪费体检 →</a></p></div>
     <div class="statusline" id="hdr"></div>
   </div>
+  <details class="secondary-disclosure" open data-disclosure="stats" data-view="dashboard"><summary id="s1StatsSummary">概览统计</summary>
   <div class="cards" data-view="dashboard">
-    <div class="card"><div class="lbl"><span>账号池</span><span class="pill" id="dashAccountPill">—</span></div><div class="big" id="dashAccounts">—</div><div class="sub" id="dashAccountsSub">加载中…</div></div>
+    <div class="card"><div class="lbl"><span>可用账号</span><span class="pill" id="dashAccountPill">—</span></div><div class="big" id="dashAccounts">—</div><div class="sub" id="dashAccountsSub">加载中…</div></div>
     <div class="card purple"><div class="lbl"><span>24h 请求</span><span class="pill" id="dashReqPill">—</span></div><div class="big" id="dashRequests">—</div><div class="sub" id="dashRequestsSub">加载中…</div></div>
     <div class="card cyan"><div class="lbl"><span>24h 切换</span><span class="pill" id="dashSwitchPill">—</span></div><div class="big" id="dashSwitches">—</div><div class="sub" id="dashSwitchesSub">加载中…</div></div>
     <div class="card green"><div class="lbl"><span>模型目录</span><span class="pill" id="dashModelPill">—</span></div><div class="big" id="dashModels">—</div><div class="sub" id="dashModelsSub">加载中…</div></div>
-  </div>
+  </div></details>
+
+  <section id="providerCardsSection" data-view="dashboard">
+    <div class="provider-cards-head"><h2 id="providerCardsTitle">供应商实时状态</h2><span class="muted" id="providerCardsMeta">加载中…</span></div>
+    <div class="provider-cards-grid" id="providerCards"></div>
+  </section>
+
+  <details class="secondary-disclosure" open data-disclosure="advice" data-view="dashboard"><summary id="s1AdviceSummary">建议线路（非实际请求）</summary>
+  <div class="card" data-view="dashboard" id="bestRouteCard">加载中…</div>
+  </details>
+
   <div class="hero" data-view="connect">
     <div><h1>接入</h1><p>添加账号、opencode 接入与客户端指定</p></div>
   </div>
   <div class="hero" data-view="settings">
     <div><h1>设置</h1><p>运行参数、免费模型与备份</p></div>
   </div>
-  <h2 data-view="dashboard">账号池</h2>
+  <details class="secondary-disclosure" open id="s1AccountsDetails" data-disclosure="accounts" data-view="dashboard"><summary id="s1AccountsSummary">账号池与管理</summary>
   <div class="more" data-view="dashboard" id="tzHint" style="margin:-6px 0 8px">重置时间按本机时区显示（上游给的是 UTC 绝对时刻）。</div>
   <div class="accfilter" data-view="dashboard">
+    <label class="account-provider-filter" for="accountProviderFilter"><span id="accountProviderLabel">供应商</span><select class="input" id="accountProviderFilter" onchange="accountProviderChanged()"><option value="">全部供应商</option></select></label>
     <label class="chk" style="margin:0"><input type="checkbox" id="showAllAccounts" checked> 显示全部账号（含已耗尽 / 冷却 / 仅凭据）</label>
-    <span class="muted" id="accCount"></span>
+    <span class="muted" id="accCount" aria-live="polite"></span>
     <a class="btn" href="/connect" style="margin-left:auto">添加账号 / 接入 →</a>
   </div>
-  <div class="grid accgrid" id="accounts" data-view="dashboard"></div>
+  <div id="accounts" data-view="dashboard"></div>
+  </details>
 
-  <h2 data-view="dashboard">建议线路 <span class="muted">仅供参考，不改变实际请求路由</span></h2>
-  <div class="card" data-view="dashboard" id="bestRouteCard">加载中…</div>
+  ${ROUTE_OVERVIEW_HTML}
 
   <h2 data-view="connect">接入控制 <span class="muted">添加账号 / opencode 接入</span></h2>
   <h2 data-view="settings">参数设置 <span class="muted">切换阈值 / 轮询 / 免费模型</span></h2>
@@ -203,7 +266,8 @@ ${navHtml("dashboard")}
       <div class="fr" id="addCustomRow" style="display:none"><label>集成 ID</label><input id="addCustom" class="input" placeholder="opencode 集成 ID，如 anthropic"></div>
       <label class="chk"><input type="checkbox" id="addConnect" checked> 同时注册到 opencode 凭据</label>
       <div class="btnrow"><button id="addBtn" class="btn primary">添加并校验</button><span id="addMsg" class="msg"></span></div>
-      <div class="more">opencode-go：全功能（用量监控 + 自动切换）。其他类型：仅注册凭据，不入切换池。</div>
+      <div class="btnrow"><button id="cgLoginBtn" class="btn">登录 ChatGPT</button><span id="cgLoginMsg" class="msg"></span></div>
+      <div class="more">OpenCode Go 与直连供应商参与账号池、用量监控和自动切换；标注「仅注册凭据」的类型不入池。</div>
     </div>
     <div class="card" data-view="settings">
       <div class="top"><div class="name">运行设置</div></div>
@@ -252,6 +316,7 @@ ${navHtml("dashboard")}
     <div class="more" id="freeHint">加载中…</div>
   </div>
 
+  <details class="secondary-disclosure" data-disclosure="models" data-view="dashboard"><summary id="s1ModelsSummary">模型可用性与价格对比</summary>
   <h2 data-view="dashboard">模型可用性<span class="muted" style="font-size:12px;font-weight:400" id="modelsMeta"></span></h2>
   <div class="card" data-view="dashboard">
     <div class="btnrow" style="margin-top:0"><button id="modelsBtn" class="btn primary">刷新各账号可用模型</button><span id="modelsMsg" class="msg"></span></div>
@@ -260,13 +325,15 @@ ${navHtml("dashboard")}
 
   <h2 data-view="dashboard">价格对比<span class="muted" style="font-size:12px;font-weight:400">（DeepSeek 官方 API = 100%）</span></h2>
   <div class="card" data-view="dashboard">${pricingTablesHtml()}</div>
+  </details>
 
-  <h2 data-view="dashboard">当前连接</h2>
+  <details class="secondary-disclosure" data-disclosure="bindings" data-view="dashboard"><summary id="s1BindingsSummary">账号选择与会话绑定</summary>
   <div class="card" data-view="dashboard" id="currentCard">加载中…</div>
+  </details>
   <h2 data-view="connect">接入（客户端）</h2>
   <div class="card" data-view="connect">
     <div class="more">「接入」= 哪个客户端在用本代理（按 User-Agent / 请求路径自动识别）。给某个接入指定账号后，<b>该接入的流量优先走这个账号</b>；优先级：接入指定 &gt; 全局手动指定（设为首选）&gt; 会话粘性 &gt; 最低压力。指定只影响「优先」：账号被停用、Key 失效、限流或<b>用量超阈值</b>时该指定自动忽略，按正常策略故障转移（不会把流量锁死）。</div>
-    <div class="tablewrap"><table><thead><tr><th>接入</th><th>最近请求<span class="muted" style="font-weight:400">（最近 500 条）</span></th><th>当前实际服务</th><th>接入指定账号</th></tr></thead><tbody id="clients"></tbody></table></div>
+    <div class="tablewrap"><table><thead><tr><th>接入</th><th>最近请求<span class="muted" style="font-weight:400">（最近 500 条）</span></th><th>最近成功流水账号</th><th>接入指定账号</th></tr></thead><tbody id="clients"></tbody></table></div>
   </div>
   <section data-view="connect">
     <h2>仅凭据账号<span class="muted" id="credMeta"></span></h2>
@@ -275,12 +342,14 @@ ${navHtml("dashboard")}
       <div class="tablewrap"><table><thead><tr><th>标签</th><th>集成</th><th>Key</th><th>状态</th><th>操作</th></tr></thead><tbody id="credRows"></tbody></table></div>
     </div>
   </section>
+  <details class="secondary-disclosure" data-disclosure="history" data-view="dashboard"><summary id="s1HistorySummary">请求与切换统计</summary>
   <h2 data-view="dashboard">切换记录</h2>
   <div class="card" data-view="dashboard" id="switchSummary">加载中…</div>
   <h2 data-view="dashboard">最近请求</h2>
   <div class="card" data-view="dashboard" id="requestSummary">加载中…</div>
   <h2 data-view="dashboard">用量告警</h2>
   <div class="tablewrap card" data-view="dashboard" style="padding:0"><table><thead><tr><th>时间</th><th>账号</th><th>窗口</th><th>阈值</th><th>用量</th></tr></thead><tbody id="alerts"></tbody></table></div>
+  </details>
   <h2 data-view="settings">备份与签名</h2>
   <div class="card" data-view="settings">
     <div class="btnrow" style="margin-top:0">
@@ -400,8 +469,13 @@ var PLAN_OPTIONS={
   "zai":[["zai-lite","Lite"],["zai-pro","Pro"],["zai-max","Max"]],
   "minimax":[["minimax-go","M Plan Go"],["minimax-explore","M Plan Explore"],["minimax-build","M Plan Build"]],
   "ollama":[["ollama-pro","Pro"],["ollama-max","Max"],["ollama-team","Team"]],
+  "opendesign":[["opendesign-go","Go"],["opendesign-plus","Go Plus"],["opendesign-pro","Go Pro"],["opendesign-max","Go Max"]],
+  "chatgpt":[["chatgpt-plus","Plus"],["chatgpt-pro","Pro"]],
+  "google-api":[["google-ultra-40",osT("Ultra 赠金 ($40/月护栏)","Ultra Credit ($40/mo cap)")],["google-ultra-80",osT("Ultra 赠金 ($80/月护栏)","Ultra Credit ($80/mo cap)")],["google-ultra-100",osT("Ultra 赠金 ($100/月护栏)","Ultra Credit ($100/mo cap)")],["google-pro-10",osT("Pro 赠金 ($10/月护栏)","Pro Credit ($10/mo cap)")],["google-payg",osT("按量直通 (不限额)","Pay-as-you-go (uncapped)")]],
   "commandcode":[["commandcode-go","Go"],["commandcode-goat","GOAT"],["commandcode-pro","Pro"],["commandcode-max10","Max 10×"],["commandcode-max20","Max 20×"]]
 };
+var ACC_GROUP_ORDER=["opencode-go","zai","minimax","commandcode","ollama","opendesign","chatgpt","google-api","deepseek-api"];
+var ACC_GROUP_NAMES={"opencode-go":"OpenCode Go","zai":"Z.ai","minimax":"MiniMax","commandcode":"Command Code","ollama":"Ollama Cloud","opendesign":"OpenDesign Cloud","chatgpt":"ChatGPT 订阅","google-api":"Google 官方"};
 function planOptionsFor(integration){ return PLAN_OPTIONS[integration]||[]; }
 function planOptionsHtml(integration, selected){
   var opts=planOptionsFor(integration);
@@ -419,7 +493,7 @@ function buildTypes(s){
   if(__typeBuilt || !s.integrationOptions) return;
   var sel=document.getElementById("addType");
   s.integrationOptions.forEach(function(o){
-    var englishIntegrations = {"opencode-go":"OpenCode Go (usage monitoring + failover)","google":"Google / Gemini (credentials only)","opencode":"OpenCode Console (credentials only)","anthropic":"Anthropic (credentials only)","openai":"OpenAI (credentials only)","deepseek":"DeepSeek (credentials only)","deepseek-api":"DeepSeek (direct, fallback only)","xai":"xAI (credentials only)","zai":"Z.ai GLM (direct, 5h/week usage)","minimax":"MiniMax M Plan (direct, 5h/week usage)","commandcode":"Command Code Provider (direct, API key)","ollama":"Ollama Cloud (API key)"};
+    var englishIntegrations = {"opencode-go":"OpenCode Go (usage monitoring + failover)","google-api":"Google AI Studio official (Carbon/Argon/Hydrogen + Ultra credit guard)","google":"Google / Gemini (credentials only)","opencode":"OpenCode Console (credentials only)","anthropic":"Anthropic (credentials only)","openai":"OpenAI (credentials only)","deepseek":"DeepSeek (credentials only)","deepseek-api":"DeepSeek (direct, fallback only)","xai":"xAI (credentials only)","zai":"Z.ai GLM (direct, 5h/week usage)","minimax":"MiniMax M Plan (direct, 5h/week usage)","commandcode":"Command Code Provider (direct, API key)","ollama":"Ollama Cloud (API key)","opendesign":"OpenDesign Cloud (Anthropic key)","chatgpt":"ChatGPT subscription (browser sign-in)"};
     var op=document.createElement("option"); op.value=o.id; op.textContent=osLang === "en" ? (englishIntegrations[o.id]||o.name) : o.name;
     if(o.id==="opencode-go") op.selected=true;
     sel.appendChild(op);
@@ -445,12 +519,12 @@ function renderCredentials(s){
 function renderModels(s){
   var wrap=document.getElementById("modelsWrap"), meta=document.getElementById("modelsMeta");
   var accts=(s.accounts||[]).filter(function(a){
-    return a.integration==="opencode-go" || a.integration==="zai" || a.integration==="minimax" || a.integration==="deepseek-api" || a.integration==="commandcode" || a.integration==="ollama";
+    return a.integration==="opencode-go" || a.integration==="zai" || a.integration==="minimax" || a.integration==="deepseek-api" || a.integration==="commandcode" || a.integration==="ollama" || a.integration==="opendesign" || a.integration==="chatgpt" || a.integration==="google-api";
   });
   var cache=s.models||{};
   var groups={};
   accts.forEach(function(a){ (groups[a.integration]=groups[a.integration]||[]).push(a); });
-  var names={ "opencode-go":"OpenCode", "zai":"Z.ai", "minimax":"MiniMax", "deepseek-api":"DeepSeek", "commandcode":"Command Code", "ollama":"Ollama Cloud" };
+  var names={ "opencode-go":"OpenCode", "zai":"Z.ai", "minimax":"MiniMax", "deepseek-api":"DeepSeek", "commandcode":"Command Code", "ollama":"Ollama Cloud", "opendesign":"OpenDesign", "chatgpt":"ChatGPT", "google-api":"Google AI Studio" };
   var parts=[], totalDiff=0, fetchedAll=0, lastTs=0, pending=0;
   Object.keys(groups).forEach(function(g){
     var list=groups[g];
@@ -479,7 +553,7 @@ function renderModels(s){
     +(totalDiff?'<div class="more" style="margin-top:4px">'+osT('组内差异已收进独立页；主面板不再铺账号矩阵。','View account differences on the models page.')+'</div>':'');
 }
 function isPoolAcct(a){
-  return a.integration==="opencode-go" || a.integration==="zai" || a.integration==="minimax" || a.integration==="deepseek-api" || a.integration==="commandcode" || a.integration==="ollama";
+  return a.integration==="opencode-go" || a.integration==="zai" || a.integration==="minimax" || a.integration==="deepseek-api" || a.integration==="commandcode" || a.integration==="ollama" || a.integration==="opendesign" || a.integration==="chatgpt" || a.integration==="google-api";
 }
 function accountUsable(a){
   if(!a.enabled) return false;
@@ -525,6 +599,7 @@ function delAcct(id){
     refresh();
   });
 }
+${ACCOUNT_LIST_SCRIPT}
 function bindActions(){
   document.getElementById("addBtn").onclick=function(){
     var b=this;
@@ -537,6 +612,7 @@ function bindActions(){
       plan: (document.getElementById("addPlan")||{}).value || undefined,
       connect: document.getElementById("addConnect").checked
     };
+    if(payload.integration==="chatgpt"){ setMsg("addMsg",osT("ChatGPT 订阅不用 Key：请点下方「登录 ChatGPT」","ChatGPT needs no key: use “Sign in to ChatGPT” below"),"err"); return; }
     if(!payload.key){ setMsg("addMsg",osT("请填写 Key","Enter an API key"),"err"); return; }
     b.disabled=true; setMsg("addMsg",osT("校验中…（拉取官方用量）","Validating and fetching usage…"));
     api("POST","/api/accounts",payload).then(function(r){
@@ -551,6 +627,31 @@ function bindActions(){
       setMsg("addMsg", parts.join(" · "), j.checkError?"err":"ok");
       if(j.added){ document.getElementById("addKey").value=""; refresh(); }
     }, function(){ b.disabled=false; setMsg("addMsg",osT("网络错误","Network error"),"err"); });
+  };
+  document.getElementById("cgLoginBtn").onclick=function(){
+    var b=this, win=window.open("about:blank","_blank");
+    b.disabled=true; setMsg("cgLoginMsg",osT("正在打开 ChatGPT 登录页…","Opening ChatGPT sign-in…"));
+    api("POST","/api/chatgpt/login",{}).then(function(r){
+      if(r.status!==200||!r.j.ok){ b.disabled=false; if(win) win.close(); setMsg("cgLoginMsg",(r.j&&r.j.error)||(osT("失败 HTTP ","Failed HTTP ")+r.status),"err"); return; }
+      if(win) win.location.href=r.j.url; else window.open(r.j.url,"_blank");
+      setMsg("cgLoginMsg",osT("请在新标签页完成登录…","Finish signing in in the new tab…"));
+      var started=Date.now(), checking=false;
+      function stopPollingError(){ clearInterval(poll); b.disabled=false; setMsg("cgLoginMsg",osT("登录状态查询失败或超时，请刷新页面后重试","Sign-in status unavailable or timed out; refresh and retry"),"err"); }
+      var poll=setInterval(function(){
+        if(Date.now()-started>11*60*1000){ stopPollingError(); return; }
+        if(checking) return;
+        checking=true;
+        api("GET","/api/chatgpt/login").then(function(p){
+          checking=false;
+          if(p.status!==200){ stopPollingError(); return; }
+          var st=p.j||{};
+          if(st.status==="pending") return;
+          clearInterval(poll); b.disabled=false;
+          if(st.status==="ok"){ setMsg("cgLoginMsg",osT("✓ 已登录 ","✓ Signed in ")+st.accountId+(st.plan?" ("+st.plan+")":""),"ok"); refresh(); }
+          else setMsg("cgLoginMsg",osT("登录失败: ","Sign-in failed: ")+String(st.error||st.status).slice(0,120),"err");
+        }).catch(stopPollingError);
+      }, 2000);
+    }, function(){ b.disabled=false; if(win) win.close(); setMsg("cgLoginMsg",osT("网络错误","Network error"),"err"); });
   };
   document.getElementById("setSwitch").oninput=function(){ document.getElementById("setSwitchVal").textContent=Number(this.value).toFixed(1)+"%"; };
   document.getElementById("setBtn").onclick=function(){
@@ -749,10 +850,12 @@ function render(s){
   hdr.title = __chain.join(", ");
   var accounts=(s.accounts||[]).filter(isPoolAcct);
   var enabled=accounts.filter(function(a){return a.enabled;}).length;
-  var goCount=accounts.filter(function(a){return a.integration==="opencode-go";}).length;
-  document.getElementById("dashAccounts").textContent=enabled+" / "+accounts.length;
-  document.getElementById("dashAccountPill").textContent=goCount+" OpenCode";
-  document.getElementById("dashAccountsSub").textContent=osT("启用 / 全部 · 直连 ","Enabled / total · Direct ")+accounts.filter(function(a){return a.integration!=="opencode-go" && a.enabled;}).length;
+  var readyCount=accounts.filter(function(a){return a.enabled && a.status==="正常";}).length;
+  var provAll={}, provReady={};
+  accounts.forEach(function(a){ provAll[a.integration]=1; if(a.enabled && a.status==="正常") provReady[a.integration]=1; });
+  document.getElementById("dashAccounts").textContent=readyCount+" / "+enabled;
+  document.getElementById("dashAccountPill").textContent=Object.keys(provReady).length+"/"+Object.keys(provAll).length+osT(" 供应商可用"," providers");
+  document.getElementById("dashAccountsSub").textContent=osT("立即可用 ","Ready ")+readyCount+osT(" · 达阈值/受限 "," · Threshold/limited ")+Math.max(0,enabled-readyCount)+osT(" · 总计 "," · Total ")+accounts.length;
   var rq=s.activity&&s.activity.requests24h?s.activity.requests24h:{requests:0,ok:0,errors:0};
   document.getElementById("dashRequests").textContent=num(rq.requests||0);
   document.getElementById("dashReqPill").textContent="24h";
@@ -790,38 +893,7 @@ function render(s){
   if(document.activeElement!==sa){ sa.checked=!!s.config.autoActivate; }
   var sa2=document.getElementById("setAlert");
   if(document.activeElement!==sa2){ sa2.value=(s.config.alertAt||[]).map(function(x){ return Math.round(x*100); }).join(", "); }
-  var showAll = document.getElementById("showAllAccounts").checked;
-  var allAccs = (s.accounts || []).filter(isPoolAcct);
-  var visibleAccs = showAll ? allAccs : allAccs.filter(accountUsable);
-  document.getElementById("accCount").textContent = osT("显示 ","Showing ")+visibleAccs.length+" / "+allAccs.length+osT(" 个账号"," accounts")
-    +(showAll ? "" : osT("（已隐藏 "+(allAccs.length-visibleAccs.length)+" 个已耗尽/冷却/仅凭据）", " (hidden: "+(allAccs.length-visibleAccs.length)+" exhausted, cooling down or credentials-only)"));
-  var acc = document.getElementById("accounts");
-  acc.innerHTML = visibleAccs.map(function(a){
-    var u = a.usage || {};
-    var cd = a.cooldownLeftMs > 0 ? '<span class="muted">'+osT(' · 冷却剩 ',' · Cooldown ')+dur(a.cooldownLeftMs)+'</span>' : "";
-    var mc = (s.models && s.models[a.id]) ? osT(' · 可用模型 ',' · Available models ')+s.models[a.id].ids.length : '';
-    var isPool = a.integration==="opencode-go" || a.integration==="zai" || a.integration==="minimax" || a.integration==="deepseek-api" || a.integration==="commandcode" || a.integration==="ollama";
-    var fallbackPill = a.fallbackOnly ? ' <span class="pill warn" style="font-size:10px">'+osT('兜底','Fallback')+'</span>' : '';
-    var bal = u.balance ? '<div class="more" style="color:#58a6ff">'+osT('余额 ','Balance ')+esc(u.balance.currency)+' '+Number(u.balance.total).toFixed(2)+(u.balance.available?'':osT(' · 不可用',' · Unavailable'))+'</div>' : '';
-    var actions = '<div class="btnrow">'
-      + (isPool && planOptionsFor(a.integration).length
-          ? '<select class="input" style="width:auto;max-width:150px" onchange="setPlan('+q(a.id)+',this.value)">'+planOptionsHtml(a.integration,a.plan)+'</select>'
-          : isPool ? '' : '<span class="pill dim">'+osT('仅凭据','Credentials only')+'</span>')
-      + (isPool && !a.fallbackOnly ? '<button class="btn sm" onclick="forceAcct('+q(a.id)+')">'+(s.current&&s.current.forcedAccountId===a.id?osT('取消首选','Clear preference'):osT('设为首选','Prefer'))+'</button>' : '')
-      + (a.cooldownLeftMs > 0 ? '<button class="btn sm" onclick="clearCooldown('+q(a.id)+')">'+osT('清除冷却','Clear cooldown')+'</button>' : '')
-      + '<button class="btn sm danger" onclick="delAcct('+q(a.id)+')">'+osT('删除','Delete')+'</button></div>';
-    return '<div class="card acc">'
-      + '<div class="top"><div style="min-width:0"><div class="name" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="'+esc(a.label)+'">'+esc(a.label)+(s.preferredAccountId===a.id?' <span class="pill ok" style="font-size:10px">'+osT('首选','Preferred')+'</span>':'')+fallbackPill+'</div>'
-      + '<div class="key" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="'+esc(a.keyMasked+' · '+a.integration)+'">'+esc(a.keyMasked)+' · '+esc(a.integration)+'</div></div>'
-      + '<span class="pill '+pillClass(a)+'">'+esc(osLang==='en'?({'正常':'Healthy','Key 无效':'Invalid key','冷却中':'Cooling down','已限流':'Rate limited','接近阈值':'Near threshold','已禁用':'Disabled','仅凭据':'Credentials only'}[a.status]||a.status):a.status)+'</span></div>'
-      + '<div class="usages">'+winMini(osT("5小时","5h"), u.rolling)+winMini(osT("周","Week"), u.weekly)+winMini(osT("月","Month"), u.monthly)+'</div>'
-      + bal
-      + '<details class="curve"><summary>'+osT('用量曲线','Usage history')+'</summary>'+spark(a.history, s.config.switchAt)+'</details>'
-      + '<div class="more" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+osT('压力 ','Pressure ')+pct(a.pressure)+osT(' · 最近使用 ',' · Last used ')+ago(a.lastUsed)+cd+mc+(a.usage?osT(' · 采集于 ',' · Updated ')+ago(a.usage.ts):'')+'</div>'
-      + (a.lastError?'<div class="more" style="color:#d29922;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="'+esc(a.lastError)+'">'+esc(a.lastError).slice(0,80)+'</div>':'')
-      + actions
-      + '</div>';
-  }).join("") || '<div class="muted">'+osT('没有可用账号 — 勾选「显示全部账号」查看已耗尽/冷却/仅凭据账号','No available accounts — select Show all accounts to view exhausted, cooling down, and credentials-only accounts')+'</div>';
+  renderAccountSection(s);
   var act=s.activity||{};
   var rq=act.requests24h||{requests:0,ok:0,errors:0,avgLatencyMs:0};
   var sw=act.switches24h||{total:0,failovers:0,rebinds:0,reasons:[]};
@@ -856,11 +928,11 @@ function render(s){
   var accById={}; (s.accounts||[]).forEach(function(a){ accById[a.id]=a; });
   var sessHtml=(cur.sessions||[]).slice(0,6).map(function(x){
     return '<span class="mono" style="margin-right:8px">'+esc((x.sessionId||"").slice(-8))+'→'+esc(accById[x.accountId]?accById[x.accountId].label:x.accountId)+'</span>';
-  }).join("") || '<span class="muted">'+osT('暂无活跃会话','No active sessions')+'</span>';
+  }).join("") || '<span class="muted">'+osT('暂无会话绑定','No session bindings')+'</span>';
   document.getElementById("currentCard").innerHTML =
-      '<div class="fr"><label>'+osT('正在服务','Serving')+'</label><b>'+esc(cur.lastAccountId?(accById[cur.lastAccountId]?accById[cur.lastAccountId].label:cur.lastAccountId):osT('暂无','None'))+'</b><span class="muted">'+osT(' · 最近一次请求选中的账号',' · Account selected for the latest request')+'</span></div>'
+      '<div class="fr"><label>'+osT('策略记录','Policy record')+'</label><b>'+esc(cur.lastAccountId?(accById[cur.lastAccountId]?accById[cur.lastAccountId].label:cur.lastAccountId):osT('暂无','None'))+'</b><span class="muted">'+osT(' · 策略上次选择，或最近会话绑定；不是实时线路',' · Last policy selection or recent session binding; not a live route')+'</span></div>'
     + '<div class="fr"><label>'+osT('手动指定','Manual preference')+'</label><b>'+esc(cur.forcedAccountId?(accById[cur.forcedAccountId]?accById[cur.forcedAccountId].label:cur.forcedAccountId):osT('未设置（按自然策略）','Not set (automatic)'))+'</b>'+(cur.forcedAccountId?' <button class="btn sm" onclick="forceAcct(null)">'+osT('解除','Clear')+'</button>':'')+'</div>'
-    + '<div class="fr"><label>'+osT('活跃会话','Active sessions')+'</label><b>'+cur.sessionCount+'</b><div style="margin-top:4px">'+sessHtml+'</div></div>'
+    + '<div class="fr"><label>'+osT('会话绑定','Session bindings')+'</label><b>'+cur.sessionCount+'</b><div style="margin-top:4px">'+sessHtml+'</div></div>'
     + '<div class="more">'+osT('手动指定后：新流量优先走该账号，已有会话会立即重绑过去；该账号被停用或 Key 失效时自动回退到自然策略。','New traffic prefers the selected account and existing sessions rebind immediately. Disabled or invalid accounts fall back to automatic selection.')+'</div>';
   // 免费模型：勾选哪些进入中转 + 优先级顺序 + 模式
   freeInitState(s);
@@ -917,7 +989,7 @@ function refreshBestRoute(){
     if(osLang==='en' && b.kind==='plan') {
       reasonText=reasonText.replace('套餐额度；当前非高峰，credits ','Plan allowance; off-peak credits ').replace('套餐额度；当前高峰，模型单价 翻倍','Plan allowance; peak model price doubled').replace('套餐额度；当前非高峰，模型单价 标准','Plan allowance; off-peak standard model price').replace('套餐额度；当前高峰','Plan allowance; peak').replace('套餐额度；当前非高峰','Plan allowance; off-peak').replace('套餐额度；无分时折扣','Plan allowance; no time discount');
     }
-    el.innerHTML='<div class="top"><div><div class="name">'+esc(b.providerName)+(b.kind==="plan"?" · "+esc(b.name):"")+'</div><div class="more">'+esc(reasonText)+osT(' · 账号 ',' · Account ')+esc(b.accountLabel||"—")+osT(' · 压力 ',' · Pressure ')+pct(b.pressure)+osT(' · 质量 ',' · Quality ')+pct(b.quality)+osT(' · 延迟 ',' · Latency ')+(b.latencyMs==null?osT("无样本","No samples"):Math.round(b.latencyMs)+"ms")+osT(' · 可靠 ',' · Reliability ')+(b.reliability==null?osT("无样本","No samples"):pct(b.reliability))+'</div></div><div class="big" style="font-size:24px;margin:0">'+usd(b.costPerM)+'<span class="muted" style="font-size:12px;font-weight:400"> /M</span></div></div><div class="more">'+osT('当前 ','Current ')+esc(osLang==='en'?(windowEn[b.window]||b.window):b.window)+osT(' · 下一次切换 ',' · Next change ')+esc(osLang==='en'?(windowEn[b.nextChange]||b.nextChange):b.nextChange)+' · <a href="/routes">'+osT('查看线路优化 →','View route optimization →')+'</a></div>';
+    el.innerHTML='<div class="top"><div><div class="name">'+esc(b.providerName)+(b.kind==="plan"?" · "+esc(b.name):"")+'</div><div class="more">'+esc(reasonText)+osT(' · 账号 ',' · Account ')+esc(b.accountLabel||"—")+osT(' · 压力 ',' · Pressure ')+(b.provider==='opendesign'?osT('未知（未接入用量）','Unknown (usage not connected)'):pct(b.pressure))+osT(' · 质量 ',' · Quality ')+pct(b.quality)+osT(' · 延迟 ',' · Latency ')+(b.latencyMs==null?osT("无样本","No samples"):Math.round(b.latencyMs)+"ms")+osT(' · 可靠 ',' · Reliability ')+(b.reliability==null?osT("无样本","No samples"):pct(b.reliability))+'</div></div><div class="big" style="font-size:24px;margin:0">'+usd(b.costPerM)+'<span class="muted" style="font-size:12px;font-weight:400"> /M</span></div></div><div class="more">'+osT('当前 ','Current ')+esc(osLang==='en'?(windowEn[b.window]||b.window):b.window)+osT(' · 下一次切换 ',' · Next change ')+esc(osLang==='en'?(windowEn[b.nextChange]||b.nextChange):b.nextChange)+' · <a href="/routes">'+osT('查看线路优化 →','View route optimization →')+'</a></div>';
   }).catch(function(){}).finally(function(){ routeRefreshing = false; });
 }
 var refreshing = false;
@@ -951,11 +1023,22 @@ showAllEl.onchange = function(){
   try { localStorage.setItem("openselect.showAllAccounts.v2", this.checked ? "1" : "0"); } catch(e) {}
   refresh();
 };
+document.querySelectorAll("details[data-disclosure]").forEach(function(d){
+  var key="openselect.disclosure.v1."+d.getAttribute("data-disclosure");
+  try {
+    var saved=localStorage.getItem(key);
+    if(saved==="1" || saved==="0") d.open=(saved==="1");
+  } catch(e) {}
+  d.addEventListener("toggle", function(){
+    try { localStorage.setItem(key, d.open ? "1" : "0"); } catch(e) {}
+  });
+});
 refresh();
 refreshBestRoute();
 setInterval(refresh, 10000);
 setInterval(refreshBestRoute, 30000);
 </script>
+${ROUTE_OVERVIEW_SCRIPT}
 </body>
 </html>
 `;
@@ -992,7 +1075,15 @@ async function readJsonBody(req: Request): Promise<Record<string, unknown> | nul
   }
 }
 
-function pubAccount(a: { id: string; label: string; integration: string; key: string; enabled: boolean; plan?: string; fallbackOnly?: boolean }) {
+function pubAccount(a: {
+  id: string;
+  label: string;
+  integration: string;
+  key: string;
+  enabled: boolean;
+  plan?: string;
+  fallbackOnly?: boolean;
+}) {
   return {
     id: a.id,
     label: a.label,
@@ -1018,15 +1109,26 @@ function pubConfig(cfg: Runtime["config"]) {
     alertCooldownSec: cfg.policy.alertCooldownSec ?? 21600,
     alertAtByWindow: cfg.policy.alertAtByWindow ?? {},
     alertQuiet: cfg.policy.alertQuiet ?? null,
-    alertEmail: cfg.policy.alertEmail ? { to: cfg.policy.alertEmail.to, from: cfg.policy.alertEmail.from, host: cfg.policy.alertEmail.host, port: cfg.policy.alertEmail.port } : null,
+    alertEmail: cfg.policy.alertEmail
+      ? {
+          to: cfg.policy.alertEmail.to,
+          from: cfg.policy.alertEmail.from,
+          host: cfg.policy.alertEmail.host,
+          port: cfg.policy.alertEmail.port,
+        }
+      : null,
   };
 }
 
 /** Refresh available-model lists for opencode-go accounts (one or all enabled). */
-async function refreshModels(rt: Runtime, only?: string): Promise<Record<string, { ok: boolean; count?: number; error?: string }>> {
+async function refreshModels(
+  rt: Runtime,
+  only?: string,
+): Promise<Record<string, { ok: boolean; count?: number; error?: string }>> {
   const cfg = rt.config;
   const targets = cfg.accounts.filter(
-    (a) => (a.integration === "opencode-go" || isProviderIntegration(a.integration)) && (only ? a.id === only : a.enabled),
+    (a) =>
+      (a.integration === "opencode-go" || isProviderIntegration(a.integration)) && (only ? a.id === only : a.enabled),
   );
   const out: Record<string, { ok: boolean; count?: number; error?: string }> = {};
   await Promise.all(
@@ -1040,8 +1142,17 @@ async function refreshModels(rt: Runtime, only?: string): Promise<Record<string,
       }
     }),
   );
-  // Ollama Cloud 的目录随账号可用模型变化；刷新后清缓存，下一次 /v1/models 会重新探测。
-  if (targets.some((a) => a.integration === "ollama")) resetCatalogCache();
+  // Ollama / OpenDesign / ChatGPT / Google 官方的目录随账号可用模型变化；刷新后清缓存，下一次 /v1/models 会重新探测。
+  if (
+    targets.some(
+      (a) =>
+        a.integration === "ollama" ||
+        a.integration === "opendesign" ||
+        a.integration === "chatgpt" ||
+        a.integration === "google-api",
+    )
+  )
+    resetCatalogCache();
   return out;
 }
 
@@ -1069,9 +1180,8 @@ function buildClientsState(rt: Runtime): Array<{
   return CLIENT_KINDS.map((kind) => {
     const st = byKind.get(kind);
     // 只有已知账号 id 才认作"服务的账号"（失败请求记的是尝试链，不是账号 id）
-    const lastAccountId = st?.lastAccountId && rt.config.accounts.some((a) => a.id === st.lastAccountId)
-      ? st.lastAccountId
-      : null;
+    const lastAccountId =
+      st?.lastAccountId && rt.config.accounts.some((a) => a.id === st.lastAccountId) ? st.lastAccountId : null;
     const pinnedAccountId = pins[kind] ?? null;
     const pinnedAcc = pinnedAccountId ? rt.config.accounts.find((a) => a.id === pinnedAccountId) : undefined;
     return {
@@ -1094,9 +1204,11 @@ async function buildState(rt: Runtime, includeBackups = false) {
   const cfg = rt.config;
   const accounts = cfg.accounts.map((a) => {
     const st = rt.state(a.id);
-    const u = rt.usages.get(a.id);
+    // Historical OpenDesign snapshots were placeholders, not provider measurements.
+    const u = a.integration === "opendesign" ? undefined : rt.usages.get(a.id);
     let status = "正常";
-    if (!a.enabled) status = a.integration === "opencode-go" || isProviderIntegration(a.integration) ? "已禁用" : "仅凭据";
+    if (!a.enabled)
+      status = a.integration === "opencode-go" || isProviderIntegration(a.integration) ? "已禁用" : "仅凭据";
     else if (st.invalid) status = "Key 无效";
     else if (st.cooldownUntil > now) status = "冷却中";
     else if (isRateLimited(u)) status = "已限流";
@@ -1114,8 +1226,10 @@ async function buildState(rt: Runtime, includeBackups = false) {
       lastUsed: st.lastUsed,
       lastError: st.lastError,
       pressure: accountPressure(u),
-      usage: u ? { ts: u.ts, rolling: u.rolling, weekly: u.weekly, monthly: u.monthly, balance: u.balance ?? null } : null,
-      history: usageHistory(a.id, 120),
+      usage: u
+        ? { ts: u.ts, rolling: u.rolling, weekly: u.weekly, monthly: u.monthly, balance: u.balance ?? null }
+        : null,
+      history: a.integration === "opendesign" ? [] : usageHistory(a.id, 120),
     };
   });
   const ws = await wireStatus(cfg);
@@ -1131,7 +1245,16 @@ async function buildState(rt: Runtime, includeBackups = false) {
     alerts: recentAlerts(20),
     backups: includeBackups
       ? await buildBackupsState()
-      : { list: [], keyFingerprint: publicKeyFingerprint(), hasKey: hasTrustAnchor(), remote: (cfg.backup?.remote ?? null), encryptRemote: cfg.backup?.encryptRemote === true, keychain:cfg.backup?.keychain === true, lastPush:lastBackupRun(), lastVerification:lastBackupRun("verify") },
+      : {
+          list: [],
+          keyFingerprint: publicKeyFingerprint(),
+          hasKey: hasTrustAnchor(),
+          remote: cfg.backup?.remote ?? null,
+          encryptRemote: cfg.backup?.encryptRemote === true,
+          keychain: cfg.backup?.keychain === true,
+          lastPush: lastBackupRun(),
+          lastVerification: lastBackupRun("verify"),
+        },
     current: {
       forcedAccountId: rt.forcedAccountId,
       // 服务刚重启还没有请求时，回退到最近活跃会话所在的账号
@@ -1175,12 +1298,29 @@ async function buildState(rt: Runtime, includeBackups = false) {
           // Ollama Cloud 的模型来自 /v1/models，由「刷新各账号可用模型」写入 modelCache；
           // 这里不能用空数组覆盖已拉取结果。
           if (ids.length > 0) m[a.id] = { ts: Date.now(), ids };
+          // 未手动刷新时，用目录里已动态发现的模型兜底，避免重启后模型页看不到这些账号。
+          else if (
+            !m[a.id] &&
+            (a.integration === "ollama" || a.integration === "opendesign" || a.integration === "chatgpt")
+          ) {
+            const prefix = `${a.integration}/`;
+            const found = Object.keys(catalog.models).filter((id) => id.startsWith(prefix));
+            if (found.length > 0) m[a.id] = { ts: Date.now(), ids: found };
+          }
         }
       }
       return m;
     })(),
     zenDeny: zenDenyMap(),
-    wire: { wired: ws.wired, written: ws.written, stale: ws.stale, total: ws.total, baseURL: ws.baseURL, path: ws.path, configExists: ws.configExists },
+    wire: {
+      wired: ws.wired,
+      written: ws.written,
+      stale: ws.stale,
+      total: ws.total,
+      baseURL: ws.baseURL,
+      path: ws.path,
+      configExists: ws.configExists,
+    },
     config: pubConfig(cfg),
     integrationOptions: INTEGRATION_OPTIONS,
   };
@@ -1217,7 +1357,7 @@ async function buildBackupsStateUncached(): Promise<{
     const signed = existsSync(`${b.path}.sig`);
     // 只对最新 2 份做验签（带 60s 缓存）：面板每 5 秒轮询，逐份解包验签会阻塞与代理共享的事件循环
     const cached = signed && hasKey && idx < 2 ? await verifyBackupCached(b.path) : null;
-    const verified = cached ? cached.verified ?? null : null;
+    const verified = cached ? (cached.verified ?? null) : null;
     list.push({
       name: b.name,
       bytes: b.bytes,
@@ -1229,7 +1369,16 @@ async function buildBackupsStateUncached(): Promise<{
     });
   }
   const backup = (await loadConfig()).backup;
-  return { list, keyFingerprint, hasKey, remote: backup?.remote ?? null, encryptRemote: backup?.encryptRemote === true, keychain:backup?.keychain === true, lastPush:lastBackupRun(), lastVerification:lastBackupRun("verify") };
+  return {
+    list,
+    keyFingerprint,
+    hasKey,
+    remote: backup?.remote ?? null,
+    encryptRemote: backup?.encryptRemote === true,
+    keychain: backup?.keychain === true,
+    lastPush: lastBackupRun(),
+    lastVerification: lastBackupRun("verify"),
+  };
 }
 
 async function buildBackupsState(): Promise<{
@@ -1326,12 +1475,75 @@ async function handleClientPin(rt: Runtime, req: Request): Promise<Response> {
   return json({ ok: true, client: kind, pinnedAccountId: acc.id });
 }
 
+/** 面板发起的 ChatGPT 浏览器登录：每个面板实例同一时间只允许一个。 */
+type ChatGptLoginState = {
+  status: "idle" | "pending" | "ok" | "error";
+  accountId?: string;
+  plan?: string;
+  error?: string;
+};
+type ChatGptLoginDeps = { login?: typeof loginWithBrowser; usage?: typeof fetchAccountUsage };
+
+async function handleChatGptLoginStart(
+  rt: Runtime,
+  login: { value: ChatGptLoginState },
+  deps: ChatGptLoginDeps = {},
+): Promise<Response> {
+  if (login.value.status === "pending")
+    return json({ ok: false, error: "已有一个 ChatGPT 登录在进行中，请先完成或等待超时" }, 409);
+  login.value = { status: "pending" };
+  let gotUrl!: (u: string) => void;
+  const urlReady = new Promise<string>((res) => {
+    gotUrl = res;
+  });
+  const job = Promise.resolve()
+    .then(() => (deps.login ?? loginWithBrowser)((u) => gotUrl(u)))
+    .then(async (oauth) => {
+      if (!oauth.accountId) throw new Error("登录成功但 id_token 里没有 chatgpt_account_id");
+      const cfg = await loadConfig();
+      const plan = oauth.planType === "plus" || oauth.planType === "pro" ? `chatgpt-${oauth.planType}` : undefined;
+      let account = cfg.accounts.find((a) => a.integration === "chatgpt" && a.oauth?.accountId === oauth.accountId);
+      if (account) {
+        account.oauth = oauth;
+        account.key = oauth.accessToken;
+        account.enabled = true;
+        if (plan) account.plan = plan;
+        else delete account.plan;
+      } else {
+        const label = `chatgpt-${(oauth.email ?? "").split("@")[0] || cfg.accounts.length + 1}`;
+        ({ account } = await addAccount(cfg, { key: oauth.accessToken, label, integration: "chatgpt", plan }));
+        account.oauth = oauth;
+        delete account.defaultEffort; // 各模型支持的推理强度不同，默认 high
+      }
+      await saveConfig(cfg);
+      rt.config = cfg;
+      const st = rt.state(account.id);
+      st.invalid = false;
+      st.cooldownUntil = 0;
+      st.lastError = null;
+      setState({ accountId: account.id, invalid: false, cooldownUntil: 0, lastError: null });
+      resetCatalogCache();
+      const u = await (deps.usage ?? fetchAccountUsage)(cfg.upstream.base, account);
+      if (u.ok) rt.setUsage(u.usage);
+      login.value = { status: "ok", accountId: account.id, plan: oauth.planType };
+    })
+    .catch((e) => {
+      login.value = { status: "error", error: String(e instanceof Error ? e.message : e) };
+    });
+  // 回调端口被占等启动失败时，job 会在拿到 URL 前结束
+  const url = await Promise.race([urlReady, job.then(() => null)]);
+  if (!url) return json({ ok: false, error: login.value.error ?? "登录未能启动" }, 500);
+  return json({ ok: true, url });
+}
+
 async function handleAddAccount(rt: Runtime, req: Request): Promise<Response> {
   const body = await readJsonBody(req);
   if (!body) return json({ ok: false, error: "请求体 JSON 无效" }, 400);
   const integration = (typeof body.integration === "string" && body.integration.trim()) || "opencode-go";
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(integration)) return json({ ok: false, error: "集成 ID 格式无效" }, 400);
   const isOllama = integration === "ollama";
+  if (integration === "chatgpt")
+    return json({ ok: false, error: "ChatGPT 订阅不能粘贴 Key 添加：请点「登录 ChatGPT」按钮在浏览器里登录" }, 400);
   const key = typeof body.key === "string" ? body.key.trim() : "";
   if (key.length < 8) return json({ ok: false, error: "Key 无效（至少 8 个字符）" }, 400);
   const label = typeof body.label === "string" ? body.label.trim() || undefined : undefined;
@@ -1354,6 +1566,10 @@ async function handleAddAccount(rt: Runtime, req: Request): Promise<Response> {
     ? body.models.filter((m): m is string => typeof m === "string" && m.trim() !== "").map((m) => m.trim())
     : undefined;
   const plan = typeof body.plan === "string" && body.plan.trim() ? body.plan.trim() : undefined;
+  const monthlyBudgetUsd =
+    typeof body.monthlyBudgetUsd === "number" && Number.isFinite(body.monthlyBudgetUsd) && body.monthlyBudgetUsd > 0
+      ? body.monthlyBudgetUsd
+      : undefined;
 
   const cfg = await loadConfig();
   const { account, added } = await addAccount(cfg, {
@@ -1362,13 +1578,15 @@ async function handleAddAccount(rt: Runtime, req: Request): Promise<Response> {
     integration,
     note: isOllama
       ? "Ollama Cloud（API Key）"
-      : isProvider
-        ? fallbackOnly
-          ? "直连供应商（仅兜底）"
-          : "直连供应商（参与切换池）"
-        : isGo
-          ? undefined
-          : "仅凭据（不在切换池）",
+      : integration === "google-api"
+        ? "Google AI Studio 官方（参与切换池 + 赠金护栏）"
+        : isProvider
+          ? fallbackOnly
+            ? "直连供应商（仅兜底）"
+            : "直连供应商（参与切换池）"
+          : isGo
+            ? undefined
+            : "仅凭据（不在切换池）",
     region,
     baseUrl,
     defaultEffort,
@@ -1376,6 +1594,7 @@ async function handleAddAccount(rt: Runtime, req: Request): Promise<Response> {
     plan,
     fallbackOnly,
   });
+  if (added && monthlyBudgetUsd !== undefined) account.monthlyBudgetUsd = monthlyBudgetUsd;
   if (!added) {
     // 已存在 key：在任何用量状态更新/setState/connectKey/保存之前直接返回，零副作用（AC-CDX r8 发现 #1）
     return json({
@@ -1411,7 +1630,7 @@ async function handleAddAccount(rt: Runtime, req: Request): Promise<Response> {
   if (!isPool) account.enabled = false;
   await saveConfig(cfg);
   rt.config = cfg;
-  if (isOllama) resetCatalogCache();
+  if (isOllama || integration === "opendesign" || integration === "google-api") resetCatalogCache();
 
   let opencode: { attempted: boolean; ok: boolean; detail: string } = { attempted: false, ok: false, detail: "" };
   if (connect && !isProvider) {
@@ -1423,8 +1642,21 @@ async function handleAddAccount(rt: Runtime, req: Request): Promise<Response> {
   const hints: string[] = [];
   if (!isPool) hints.push("非切换池类型：仅注册 opencode 凭据，不参与用量监控与自动切换");
   else if (checkError) hints.push("用量校验失败：账号已启用，但用量暂不可用；请求会按失败进入冷却/故障转移");
+  else if (integration === "google-api")
+    hints.push(
+      "Google AI Studio 官方：已启用 Carbon / Argon / Hydrogen 与动态模型发现；月度赠金护栏按当月实测 Token 自动折算防超支",
+    );
+  else if (integration === "opendesign")
+    hints.push(
+      "OpenDesign Cloud：需要付费套餐的 anthropic-messages 类型 Key；模型由 /v1/models 发现，别名 opendesign/<模型名>",
+    );
   else if (isOllama) hints.push("Ollama Cloud：需要 API Key，模型由 ollama.com/v1 提供；按量/订阅额度见价格表");
-  else if (isProvider) hints.push(fallbackOnly ? "DeepSeek 官方：仅兜底，其它账号/供应商都不可用时才使用" : "直连供应商：已参与 5h/周额度监控与自动切换");
+  else if (isProvider)
+    hints.push(
+      fallbackOnly
+        ? "DeepSeek 官方：仅兜底，其它账号/供应商都不可用时才使用"
+        : "直连供应商：已参与 5h/周额度监控与自动切换",
+    );
   return json({
     ok: true,
     added,
@@ -1449,10 +1681,24 @@ async function handleUpdateAccount(rt: Runtime, id: string, req: Request): Promi
     setState({ accountId: id, cooldownUntil: 0, lastError: null });
     return json({ ok: true, cleared: true, account: pubAccount(a) });
   }
-  if (body.plan !== undefined) {
-    a.plan = typeof body.plan === "string" && body.plan.trim() ? body.plan.trim() : undefined;
+  if (body.plan !== undefined || body.monthlyBudgetUsd !== undefined) {
+    if (body.plan !== undefined) {
+      a.plan = typeof body.plan === "string" && body.plan.trim() ? body.plan.trim() : undefined;
+    }
+    if (body.monthlyBudgetUsd !== undefined) {
+      if (
+        typeof body.monthlyBudgetUsd === "number" &&
+        Number.isFinite(body.monthlyBudgetUsd) &&
+        body.monthlyBudgetUsd > 0
+      ) {
+        a.monthlyBudgetUsd = body.monthlyBudgetUsd;
+      } else {
+        delete a.monthlyBudgetUsd;
+      }
+    }
     await saveConfig(cfg);
     rt.config = cfg;
+    if (a.integration === "google-api") rt.setUsage(computeGoogleMonthlyUsage(a));
     return json({ ok: true, account: pubAccount(a) });
   }
   if (a.integration !== "opencode-go" && !isProviderIntegration(a.integration)) {
@@ -1518,7 +1764,8 @@ async function handleSettings(rt: Runtime, req: Request): Promise<Response> {
   }
   if ("switchAt" in body) {
     const v = Number(body.switchAt);
-    if (!Number.isFinite(v) || v < SWITCH_AT_MIN || v > SWITCH_AT_MAX) errs.push(`阈值须在 ${SWITCH_AT_MIN}–${SWITCH_AT_MAX} 之间`);
+    if (!Number.isFinite(v) || v < SWITCH_AT_MIN || v > SWITCH_AT_MAX)
+      errs.push(`阈值须在 ${SWITCH_AT_MIN}–${SWITCH_AT_MAX} 之间`);
     else cfg.policy.switchAt = v;
   }
   if ("pollSec" in body) {
@@ -1563,7 +1810,9 @@ async function handleSettings(rt: Runtime, req: Request): Promise<Response> {
     if (!Array.isArray(raw) || raw.some((n) => typeof n !== "number" || !Number.isFinite(n) || n <= 0 || n > 150)) {
       errs.push("告警阈值须为 1–150 的百分比数组");
     } else {
-      cfg.policy.alertAt = [...new Set((raw as number[]).map((n) => Math.round(n * 1000) / 100000))].sort((a, b) => a - b);
+      cfg.policy.alertAt = [...new Set((raw as number[]).map((n) => Math.round(n * 1000) / 100000))].sort(
+        (a, b) => a - b,
+      );
     }
   }
   if ("alertAtByWindow" in body) {
@@ -1575,11 +1824,16 @@ async function handleSettings(rt: Runtime, req: Request): Promise<Response> {
       for (const w of ["rolling", "weekly", "monthly"]) {
         const list = (raw as Record<string, unknown>)[w];
         if (list === undefined || list === null) continue;
-        if (!Array.isArray(list) || list.some((n) => typeof n !== "number" || !Number.isFinite(n) || n <= 0 || n > 150)) {
+        if (
+          !Array.isArray(list) ||
+          list.some((n) => typeof n !== "number" || !Number.isFinite(n) || n <= 0 || n > 150)
+        ) {
           errs.push(`分窗口阈值 ${w} 须为 1–150 的百分比数组`);
           continue;
         }
-        const cleaned = [...new Set((list as number[]).map((n) => Math.round(n * 1000) / 100000))].sort((a, b) => a - b);
+        const cleaned = [...new Set((list as number[]).map((n) => Math.round(n * 1000) / 100000))].sort(
+          (a, b) => a - b,
+        );
         if (cleaned.length > 0) out[w] = cleaned; // 空 = 跟随全局
       }
       if (!errs.length) cfg.policy.alertAtByWindow = out;
@@ -1677,11 +1931,151 @@ function handleSwitches(url: URL): Response {
   return Response.json({ ...res, now: Date.now() });
 }
 
-export function startDashboard(rt: Runtime, opts: { hostname?: string; port?: number } = {}): {
+async function customModelsData(rt: Runtime) {
+  const cfg = await loadConfig();
+  const catalog = await loadCatalog().catch(() => loadLocalCatalog());
+  const now = Date.now();
+  const providers = ["opencode-go", ...Object.keys(PROVIDER_LABELS)];
+  const models: Record<string, string[]> = {};
+  for (const provider of providers) {
+    const integration =
+      provider === "opencode-go" ? provider : providerIntegration(provider as keyof typeof PROVIDER_LABELS);
+    const ids = new Set<string>();
+    for (const m of Object.values(catalog.models)) {
+      if (
+        (m.provider ?? "opencode-go") === provider &&
+        m.id !== "coding-auto" &&
+        m.id !== "gpt-auto" &&
+        m.id !== "gemini-auto"
+      ) {
+        ids.add(m.upstreamModel ?? m.id);
+      }
+    }
+    for (const account of cfg.accounts.filter((a) => a.integration === integration)) {
+      for (const id of modelCache.get(account.id)?.ids ?? []) {
+        const item = catalog.models[id];
+        ids.add(
+          item?.upstreamModel ??
+            (provider !== "opencode-go" && id.startsWith(provider + "/") ? id.slice(provider.length + 1) : id),
+        );
+      }
+      for (const id of account.models ?? []) ids.add(id);
+    }
+    models[provider] = [...ids].sort();
+  }
+  return {
+    routes: cfg.customRoutes ?? [],
+    codingAuto: {
+      order: codingAutoOrder(cfg.policy.codingAutoOrder),
+      routingMode: cfg.policy.routingMode ?? "manual",
+    },
+    gptAuto: buildGptAutoRoute(rt, catalog),
+    geminiAuto: buildGeminiAutoRoute(rt, catalog),
+    accounts: cfg.accounts.map((a) => {
+      const st = rt.state(a.id);
+      const u = a.integration === "opendesign" ? undefined : rt.usages.get(a.id);
+      const p = accountPressure(u);
+      const pendingReset = hasPendingQuotaReset(st.lastError, now);
+      const ready =
+        a.enabled &&
+        !st.invalid &&
+        st.cooldownUntil <= now &&
+        !isRateLimited(u) &&
+        p < cfg.policy.switchAt &&
+        !pendingReset;
+      return {
+        id: a.id,
+        label: a.label,
+        integration: a.integration,
+        enabled: a.enabled,
+        ready,
+        pendingReset,
+        cooldownLeftMs: Math.max(0, st.cooldownUntil - now),
+        lastError: st.lastError,
+        pressure: a.integration === "opendesign" ? null : p,
+      };
+    }),
+    providers,
+    models,
+    proxyPort: cfg.proxy.port,
+  };
+}
+
+async function saveCustomModel(rt: Runtime, req: Request): Promise<Response> {
+  let body: { route?: CustomRoute; expectedVersion?: number | null };
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    return json({ ok: false, error: "Invalid JSON" }, 400);
+  }
+  try {
+    if (!body?.route || typeof body.route !== "object" || Array.isArray(body.route))
+      return json({ ok: false, error: "Missing route" }, 400);
+    const result = await mutateConfig(async (raw) => {
+      const accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
+      const routes = raw.customRoutes ?? [];
+      validateCustomRoutes(routes, accounts);
+      const existing = routes.find((r) => r.id === body.route!.id);
+      if (existing ? body.expectedVersion !== existing.version : body.expectedVersion !== null)
+        throw new ConfigConflict("Version conflict or duplicate ID; reload before saving");
+      const route = { ...body.route!, version: existing ? existing.version + 1 : 1 };
+      const updated = existing ? routes.map((r) => (r.id === existing.id ? route : r)) : [...routes, route];
+      validateCustomRoutes(updated, accounts);
+      await writeFileAtomic(CONFIG_PATH + ".custom-routes.bak", JSON.stringify(raw, null, 2) + "\n", 0o600);
+      raw.customRoutes = updated;
+      return { route, updated };
+    });
+    rt.config.customRoutes = result.updated;
+    return json({ ok: true, route: result.route });
+  } catch (e) {
+    return json(
+      { ok: false, error: e instanceof Error ? e.message : "Save failed" },
+      e instanceof ConfigConflict ? 409 : 400,
+    );
+  }
+}
+
+async function previewCustomModel(rt: Runtime, req: Request): Promise<Response> {
+  try {
+    const data = (await req.json()) as {
+      route?: CustomRoute;
+      body?: unknown;
+      protocol?: string;
+      contextHeader?: string;
+    };
+    if (
+      !data.route ||
+      !data.body ||
+      typeof data.body !== "object" ||
+      Array.isArray(data.body) ||
+      (data.protocol !== "messages" && data.protocol !== "responses") ||
+      (data.contextHeader !== undefined && typeof data.contextHeader !== "string")
+    )
+      return json({ ok: false, error: "Invalid preview input" }, 400);
+    validateCustomRoutes([data.route], rt.config.accounts);
+    const plan = previewCustomRoute(
+      rt,
+      data.route,
+      data.body as Record<string, unknown>,
+      data.protocol,
+      undefined,
+      data.contextHeader || null,
+    );
+    return Response.json({ ok: true, plan });
+  } catch (e) {
+    return json({ ok: false, error: e instanceof Error ? e.message : "Preview failed" }, 400);
+  }
+}
+
+export function startDashboard(
+  rt: Runtime,
+  opts: { hostname?: string; port?: number; chatGptLoginDeps?: ChatGptLoginDeps } = {},
+): {
   server: ReturnType<typeof Bun.serve>;
   stop: () => void;
 } {
   let verificationJob: ReturnType<typeof Bun.spawn> | null = null;
+  const chatGptLogin: { value: ChatGptLoginState } = { value: { status: "idle" } };
   const server = Bun.serve({
     hostname: opts.hostname ?? rt.config.dashboard.host,
     port: opts.port ?? rt.config.dashboard.port,
@@ -1692,44 +2086,157 @@ export function startDashboard(rt: Runtime, opts: { hostname?: string; port?: nu
         const p = url.pathname;
         if ((req.method === "POST" || req.method === "DELETE") && p.startsWith("/api/")) {
           if (!writeAllowed(req)) return json({ ok: false, error: "跨站请求被拒绝（Origin 校验失败）" }, 403);
-          if (req.method === "POST" && !jsonContent(req)) return json({ ok: false, error: "Content-Type 须为 application/json" }, 415);
+          if (req.method === "POST" && !jsonContent(req))
+            return json({ ok: false, error: "Content-Type 须为 application/json" }, 415);
         }
         if (p === "/connect/" || p === "/settings/") {
           return Response.redirect(new URL(p.slice(0, -1), url).toString(), 302);
         }
+        if (p === "/api/my-models" && req.method === "GET") return Response.json(await customModelsData(rt));
+        if (p === "/api/my-models" && req.method === "POST") return saveCustomModel(rt, req);
+        if (p === "/api/my-models/preview" && req.method === "POST") return previewCustomModel(rt, req);
+        if (p === "/api/my-models/reselect" && req.method === "POST") {
+          const body = await readJsonBody(req);
+          if (
+            !body ||
+            Array.isArray(body) ||
+            ![body.routeId, body.project, body.session].every((v) => typeof v === "string" && v.trim().length > 0)
+          )
+            return json({ ok: false, error: "需要完整的模型、项目和会话" }, 400);
+          const { routeId, project, session } = body as { routeId: string; project: string; session: string };
+          if (!rt.config.customRoutes?.some((route) => route.id === routeId))
+            return json({ ok: false, error: "模型不存在" }, 400);
+          return json({
+            ok: true,
+            cleared: rt.clearCustomRouteBinding(customRouteBindingKey(routeId, project, session)),
+          });
+        }
+        if (p === "/my-models" && req.method === "GET")
+          return new Response(customModelsPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
         if (p === "/api/state") return Response.json(await buildState(rt, url.searchParams.get("view") === "settings"));
         if (p === "/api/stats") return Response.json(buildStats(rt, url));
         if (p === "/api/tokens") return Response.json(await buildTokenStats(rt, url));
+        if (p === "/api/token-optimizer" && req.method === "GET") {
+          const now = Date.now();
+          return Response.json({
+            ok: true,
+            config: resolveTokenOptimizer(rt.config.policy?.tokenOptimizer),
+            peakArbitrage: evaluatePeakArbitrage(now),
+            expiringAccounts: scanExpiringAccounts(rt.config.accounts, (id) => rt.usages.get(id), now),
+          });
+        }
+        if (p === "/api/token-optimizer" && req.method === "POST") {
+          const body = await readJsonBody(req);
+          if (!body || Array.isArray(body)) return json({ ok: false, error: "请求体 JSON 无效" }, 400);
+          const cfg = await loadConfig();
+          const cur = resolveTokenOptimizer(cfg.policy.tokenOptimizer);
+          const next = {
+            peakDodge: typeof body.peakDodge === "boolean" ? body.peakDodge : cur.peakDodge,
+            expiringHarvester:
+              typeof body.expiringHarvester === "boolean" ? body.expiringHarvester : cur.expiringHarvester,
+            softWatermarkEnabled:
+              typeof body.softWatermarkEnabled === "boolean" ? body.softWatermarkEnabled : cur.softWatermarkEnabled,
+            softWatermark:
+              typeof body.softWatermark === "number" && Number.isFinite(body.softWatermark)
+                ? Math.min(0.95, Math.max(0.7, body.softWatermark))
+                : cur.softWatermark,
+            tailGuard: typeof body.tailGuard === "boolean" ? body.tailGuard : cur.tailGuard,
+            tailGuardMaxTokens:
+              typeof body.tailGuardMaxTokens === "number" && Number.isFinite(body.tailGuardMaxTokens)
+                ? Math.min(100_000, Math.max(4_000, Math.round(body.tailGuardMaxTokens)))
+                : cur.tailGuardMaxTokens,
+            adaptiveEffort: typeof body.adaptiveEffort === "boolean" ? body.adaptiveEffort : cur.adaptiveEffort,
+          };
+          cfg.policy.tokenOptimizer = next;
+          await saveConfig(cfg);
+          rt.config = cfg;
+          const now = Date.now();
+          return json({
+            ok: true,
+            config: resolveTokenOptimizer(cfg.policy.tokenOptimizer),
+            peakArbitrage: evaluatePeakArbitrage(now),
+            expiringAccounts: scanExpiringAccounts(rt.config.accounts, (id) => rt.usages.get(id), now),
+          });
+        }
+        if (p === "/api/tokens/daily.csv") {
+          const days = Number(url.searchParams.get("days") ?? 30);
+          return new Response(await tokenDailyCsv(days), {
+            headers: {
+              "content-type": "text/csv; charset=utf-8",
+              "content-disposition": `attachment; filename="openselect-daily-${new Date().toISOString().slice(0, 10)}.csv"`,
+            },
+          });
+        }
         if (p === "/api/routes") return Response.json(await buildRouteAdvice(rt));
         if (p === "/api/routes/preview" && req.method === "GET") {
-          const thinking = url.searchParams.get("thinking") ?? "unspecified", image = url.searchParams.get("image") ?? "";
-          if (!["on","off","unspecified"].includes(thinking) || !["","base64","url","file"].includes(image)) return json({error:"Invalid preview requirements"},400);
+          const thinking = url.searchParams.get("thinking") ?? "unspecified",
+            image = url.searchParams.get("image") ?? "";
+          if (!["on", "off", "unspecified"].includes(thinking) || !["", "base64", "url", "file"].includes(image))
+            return json({ error: "Invalid preview requirements" }, 400);
           try {
-            const requirements = requestRequirements({thinking:thinking === "unspecified" ? undefined : {type:thinking === "on" ? "enabled" : "disabled"},messages:[{content:image ? [{type:"image",source:{type:image}}] : []}]},url.searchParams.get("context") || null);
-            return Response.json(buildRoutingPlan(rt,requirements,url.searchParams.get("client") || "other",url.searchParams.get("session")));
-          } catch { return json({error:"Invalid context capacity"},400); }
+            const requirements = requestRequirements(
+              {
+                thinking: thinking === "unspecified" ? undefined : { type: thinking === "on" ? "enabled" : "disabled" },
+                messages: [{ content: image ? [{ type: "image", source: { type: image } }] : [] }],
+              },
+              url.searchParams.get("context") || null,
+            );
+            return Response.json(
+              buildRoutingPlan(
+                rt,
+                requirements,
+                url.searchParams.get("client") || "other",
+                url.searchParams.get("session"),
+              ),
+            );
+          } catch {
+            return json({ error: "Invalid context capacity" }, 400);
+          }
         }
         if (p === "/api/traces") return Response.json(readTraces(url.searchParams.get("id") || undefined));
         if (p === "/api/pricing/collect" && req.method === "POST") return Response.json(await collectTimePricing());
         if (p === "/api/requests") return handleRequests(url);
         if (p === "/api/switches") return handleSwitches(url);
-        if (p === "/stats") return new Response(statsPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
-        if (p === "/tokens") return new Response(tokenStatsPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
-        if (p === "/routes") return new Response(routesPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
-        if (p === "/models") return new Response(availabilityPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
-        if (p === "/requests") return new Response(requestsPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
-        if (p === "/switches") return new Response(switchesPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
+        if (p === "/stats")
+          return new Response(statsPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
+        if (p === "/tokens")
+          return new Response(tokenStatsPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
+        if (p === "/routes")
+          return new Response(routesPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
+        if (p === "/models")
+          return new Response(availabilityPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
+        if (p === "/requests")
+          return new Response(requestLogWithTraceStatus(requestsPage()), {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        if (p === "/switches")
+          return new Response(switchesPage(), { headers: { "content-type": "text/html; charset=utf-8" } });
         if (p === "/api/backup" && req.method === "POST") return handleBackup(req);
         if (p === "/api/backup/verify" && req.method === "POST") {
-          if (verificationJob) return json({ok:false,error:"Verification already running"},409);
-          if (!latestBackup()) return json({ok:false,error:"No local backup to verify"},404);
-          await recordBackupRun({ok:false,operation:"verify",encrypted:rt.config.backup?.encryptRemote===true,reason:"running"});
-          verificationJob = Bun.spawn([process.execPath,join(import.meta.dir,"cli.ts"),"backup","--verify"],{stdout:"ignore",stderr:"ignore"});
-          void verificationJob.exited.then(async(code)=>{
-            verificationJob=null;backupStateCache=null;
-            if (code !== 0) await recordBackupRun({ok:false,operation:"verify",encrypted:rt.config.backup?.encryptRemote===true,reason:"verification-failed"});
+          if (verificationJob) return json({ ok: false, error: "Verification already running" }, 409);
+          if (!latestBackup()) return json({ ok: false, error: "No local backup to verify" }, 404);
+          await recordBackupRun({
+            ok: false,
+            operation: "verify",
+            encrypted: rt.config.backup?.encryptRemote === true,
+            reason: "running",
           });
-          return json({ok:true,started:true},202);
+          verificationJob = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), "backup", "--verify"], {
+            stdout: "ignore",
+            stderr: "ignore",
+          });
+          void verificationJob.exited.then(async (code) => {
+            verificationJob = null;
+            backupStateCache = null;
+            if (code !== 0)
+              await recordBackupRun({
+                ok: false,
+                operation: "verify",
+                encrypted: rt.config.backup?.encryptRemote === true,
+                reason: "verification-failed",
+              });
+          });
+          return json({ ok: true, started: true }, 202);
         }
         if (p === "/api/accounts/force" && req.method === "POST") return handleForceAccount(rt, req);
         if (p === "/api/clients/pin" && req.method === "POST") return handleClientPin(rt, req);
@@ -1738,6 +2245,9 @@ export function startDashboard(rt: Runtime, opts: { hostname?: string; port?: nu
           return new Response(HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
         }
         if (p === "/api/accounts" && req.method === "POST") return handleAddAccount(rt, req);
+        if (p === "/api/chatgpt/login" && req.method === "POST")
+          return handleChatGptLoginStart(rt, chatGptLogin, opts.chatGptLoginDeps);
+        if (p === "/api/chatgpt/login" && req.method === "GET") return json(chatGptLogin.value);
         if (p === "/api/settings" && req.method === "POST") return handleSettings(rt, req);
         if (p === "/api/wire" && req.method === "POST") return handleWire(rt);
         if (p === "/api/unwire" && req.method === "POST") return handleUnwire(rt);
@@ -1750,7 +2260,7 @@ export function startDashboard(rt: Runtime, opts: { hostname?: string; port?: nu
         }
         return new Response("not found", { status: 404 });
       } catch (e) {
-        return json({ ok: false, error: String(e) }, 500);
+        return json({ ok: false, error: String(e) }, e instanceof ConfigConflict ? 409 : 500);
       }
     },
   });

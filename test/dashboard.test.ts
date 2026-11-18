@@ -900,7 +900,8 @@ test("console API: 免费模型的可选/优先级/模式（面板「免费模�
     expect(routesHtml).toContain('id="deepseekCommand"');
     const routesApi = (await (await fetch(`${base}/api/routes`)).json()) as J;
     expect(routesApi.proxyPort).toBe(rt.config.proxy.port);
-    expect(routesApi.providers.length).toBe(6);
+    expect(routesApi.providers.length).toBe(8);
+    expect(routesApi.providers.some((p: J) => p.id === "chatgpt")).toBe(true);
     expect(routesApi.plans.length).toBeGreaterThan(5);
     expect(routesApi.scoring.qualityWeight).toBe(0.2);
     expect(routesApi.candidates[0]).toHaveProperty("latencyScore");

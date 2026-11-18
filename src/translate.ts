@@ -35,15 +35,32 @@ export interface TranslatedAnthropicRequest {
   approxInputTokens: number;
 }
 
+/** A Messages content block cannot be preserved by this Chat adapter. */
+export class UnsupportedChatContentError extends Error {
+  readonly code = "openselect_unsupported_content_block";
+
+  constructor() {
+    super("Messages history contains content that cannot be converted to Chat without loss.");
+    this.name = "UnsupportedChatContentError";
+  }
+
+  toAnthropicError(): Record<string, unknown> {
+    return { type: "error", error: { type: "invalid_request_error", code: this.code, message: this.message } };
+  }
+}
+
 function normalizeParts(parts: Array<Record<string, unknown>>): unknown {
   if (parts.every((p) => p.type === "text")) return parts.map((p) => String(p.text ?? "")).join("");
   return parts;
 }
 
 function imageUrlFromSource(source: Record<string, unknown>): string {
-  return source.type === "url"
+  if (source.type !== "url" && source.type !== "base64") throw new UnsupportedChatContentError();
+  const url = source.type === "url"
     ? String(source.url ?? "")
     : `data:${String(source.media_type ?? "image/png")};base64,${String(source.data ?? "")}`;
+  if (!url) throw new UnsupportedChatContentError();
+  return url;
 }
 
 /** 拆分 tool_result：文本进 tool 消息；图片转 image_url 附到随后的 user 消息（v1 不丢图）。 */
@@ -59,10 +76,11 @@ function splitToolResult(content: unknown): { text: string; images: string[] } {
       else if (b.type === "image") {
         const url = imageUrlFromSource((b.source ?? {}) as Record<string, unknown>);
         if (url) images.push(url);
-      }
+      } else throw new UnsupportedChatContentError();
     }
     return { text: texts.join(""), images };
   }
+  if (typeof content === "object" && "type" in content) throw new UnsupportedChatContentError();
   return { text: JSON.stringify(content), images: [] };
 }
 
@@ -89,7 +107,7 @@ export function effectiveStopReason(fr: unknown, hasTools: boolean): string {
   return "tool_use";
 }
 
-/** Anthropic /v1/messages 请求体 → OpenAI /chat/completions 请求体。仅处理已知块类型，未知块丢弃。 */
+/** Anthropic /v1/messages 请求体 → OpenAI /chat/completions；不能保留的内容块明确拒绝。 */
 export function translateAnthropicRequest(
   input: Record<string, unknown>,
   model: string,
@@ -101,11 +119,13 @@ export function translateAnthropicRequest(
   if (typeof system === "string" && system.trim()) {
     msgs.push({ role: "system", content: system });
   } else if (Array.isArray(system)) {
+    if (system.some((b) => (b as { type?: string } | null)?.type !== "text")) throw new UnsupportedChatContentError();
     const txt = system
-      .filter((b) => (b as { type?: string } | null)?.type === "text")
       .map((b) => String((b as { text?: unknown }).text ?? ""))
       .join("\n\n");
     if (txt.trim()) msgs.push({ role: "system", content: txt });
+  } else if (system != null && typeof system !== "string") {
+    throw new UnsupportedChatContentError();
   }
 
   const conv = Array.isArray(input.messages) ? (input.messages as Array<Record<string, unknown>>) : [];
@@ -113,14 +133,15 @@ export function translateAnthropicRequest(
     const rawRole = m?.role;
     const role = rawRole === "assistant" ? "assistant" : rawRole === "system" ? "system" : "user";
     const content = m?.content;
+    if (content != null && typeof content !== "string" && !Array.isArray(content)) throw new UnsupportedChatContentError();
     if (role === "system") {
       // Claude Code（mid-conversation system beta）会在 messages 内嵌 role:"system"
+      if (Array.isArray(content) && content.some((b) => b?.type !== "text")) throw new UnsupportedChatContentError();
       const txt =
         typeof content === "string"
           ? content
           : Array.isArray(content)
             ? (content as Array<Record<string, unknown>>)
-                .filter((b) => b?.type === "text")
                 .map((b) => String(b.text ?? ""))
                 .join("\n\n")
             : "";
@@ -138,6 +159,7 @@ export function translateAnthropicRequest(
     const toolImages: Array<Record<string, unknown>> = [];
     let text = "";
     let reasoning = "";
+    let sawThinking = false;
     const flushText = (): void => {
       if (text) {
         parts.push({ type: "text", text });
@@ -146,9 +168,11 @@ export function translateAnthropicRequest(
     };
     for (const b of blocks) {
       const t = b?.type;
-      if (t === "text") {
-        if (typeof b.text === "string") text += b.text;
-      } else if (t === "thinking" && role === "assistant" && typeof b.thinking === "string") {
+      if (t === "text" && typeof b.text === "string") {
+        text += b.text;
+      } else if (t === "thinking" && role === "assistant" && model.startsWith("deepseek") &&
+        typeof b.thinking === "string" && (b.signature == null || b.signature === "")) {
+        sawThinking = true;
         reasoning += b.thinking;
       } else if (t === "image") {
         flushText();
@@ -165,10 +189,12 @@ export function translateAnthropicRequest(
         const r = splitToolResult(b.content);
         toolMsgs.push({ role: "tool", tool_call_id: b.tool_use_id, content: r.text });
         for (const url of r.images) toolImages.push({ type: "image_url", image_url: { url } });
+      } else {
+        throw new UnsupportedChatContentError();
       }
-      // redacted_thinking / document / search_result 暂不翻译。
     }
     flushText();
+    if (sawThinking && !parts.length && !toolCalls.length) throw new UnsupportedChatContentError();
     msgs.push(...toolMsgs);
     if (role === "assistant") {
       const msg: Record<string, unknown> = { role: "assistant" };
@@ -226,6 +252,17 @@ export function translateAnthropicRequest(
   // 其余 Anthropic 专属字段不传给 OpenAI 兼容上游。
 
   return { body: out, stream, approxInputTokens: approximateInputTokens(out) };
+}
+
+/** Use the converter itself so route preflight cannot drift from its content rules. */
+export function canTranslateAnthropicToChat(input: Record<string, unknown>, model: string): boolean {
+  try {
+    translateAnthropicRequest(input, model);
+    return true;
+  } catch (error) {
+    if (error instanceof UnsupportedChatContentError) return false;
+    throw error;
+  }
 }
 
 /** 粗略文本 token 估计：UTF-8 字节数 / 4；图片 token 因上游模型而异，不在估算内。 */

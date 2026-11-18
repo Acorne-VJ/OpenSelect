@@ -1,0 +1,111 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Script } from "node:vm";
+import type { CustomRoute } from "../src/types";
+
+const home = mkdtempSync(join(tmpdir(), 'openselect-custom-test-'));
+process.env.HOME = home;
+process.env.OPENSELECT_DB_PATH = join(home, 'test.sqlite');
+if (!home.startsWith(join(tmpdir(), 'openselect-custom-test-')) || !process.env.OPENSELECT_DB_PATH.startsWith(home + '/')) throw new Error('Refusing test without isolated HOME and DB');
+const { defaultConfig, loadConfig, saveConfig, CONFIG_PATH, DB_PATH } = await import('../src/config');
+if (CONFIG_PATH !== join(home, '.openselect', 'config.json') || DB_PATH !== process.env.OPENSELECT_DB_PATH) throw new Error('Refusing test with captured non-isolated paths');
+const { loadLocalCatalog } = await import('../src/catalog');
+const { Runtime } = await import('../src/state');
+const { ensureChatGptToken } = await import('../src/chatgpt_auth');
+const { startDashboard } = await import('../src/dashboard');
+
+const account = { id: 'acc', label: 'Account', integration: 'opencode-go', key: 'SECRET_KEY_123', enabled: true, addedAt: 0, oauth: { accessToken: 'SECRET_OAUTH_123', refreshToken: 'SECRET_REFRESH_123', idToken: 'SECRET_ID_123', accountId: 'x', expiresAt: 1, lastRefresh: 1 } };
+const candidate = { id: 'one', provider: 'opencode-go', model: 'deepseek-v4.1-flash', enabled: true, accounts: { mode: 'all' } };
+const route = { id: 'my/example', name: 'Example', version: 17, enabled: true, mode: 'cross-model', candidates: [candidate] };
+
+test('reselect clears only the specified saved route binding and validates requests', async () => {
+  const cfg = defaultConfig(); cfg.accounts = [account]; cfg.customRoutes = [route as CustomRoute];
+  const rt = new Runtime(cfg, await loadLocalCatalog());
+  const { customRouteBindingKey } = await import('../src/custom_routes');
+  const key = customRouteBindingKey(route.id, 'local-default', 's1');
+  const other = customRouteBindingKey(route.id, 'other', 's1');
+  rt.bindCustomRoute(key, 'one', 'acc'); rt.bindCustomRoute(other, 'one', 'acc');
+  const dash = startDashboard(rt, { port: 0 });
+  const base = `http://127.0.0.1:${dash.server.port}`;
+  const post = (body: unknown, headers: Record<string,string> = {}) => fetch(base + '/api/my-models/reselect', { method:'POST', headers: { 'content-type':'application/json', ...headers }, body: JSON.stringify(body) });
+  const target = { routeId:route.id, project:'local-default', session:'s1' };
+  try {
+    for (const body of [[], {}, { ...target, session:'' }, { ...target, project:'  ' }, { ...target, routeId:'my/missing' }]) expect((await post(body)).status).toBe(400);
+    expect((await post(target, { origin:'https://example.com' })).status).toBe(403);
+    expect((await post(target, { 'content-type':'text/plain' })).status).toBe(415);
+    let response = await post(target); expect(response.status).toBe(200); expect(await response.json()).toEqual({ok:true,cleared:true});
+    expect(rt.getCustomRouteBinding(key)).toBeUndefined(); expect(rt.getCustomRouteBinding(other)?.accountId).toBe('acc');
+    response = await post(target); expect(await response.json()).toEqual({ok:true,cleared:false});
+  } finally { dash.stop(); }
+});
+
+test('custom models API edits latest config, validates, detects conflicts, keeps secrets private and renders valid scripts', async () => {
+  const cfg = defaultConfig(); cfg.accounts = [account];
+  await saveConfig(cfg);
+  const rt = new Runtime(cfg, await loadLocalCatalog());
+  const dash = startDashboard(rt, { port: 0 });
+  const base = `http://127.0.0.1:${dash.server.port}`;
+  const post = (path: string, body: unknown, origin?: string) => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...(origin ? { origin } : {}) }, body: JSON.stringify(body) });
+  try {
+    let r = await post('/api/my-models', { route, expectedVersion: null });
+    expect(r.status).toBe(200); expect((await r.json() as { route: { version: number } }).route.version).toBe(1);
+    r = await post('/api/my-models', { route, expectedVersion: null }); expect(r.status).toBe(409);
+    const raw = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')); raw.policy.customPreserved = 'latest'; raw.unrelated = { value: 42 }; writeFileSync(CONFIG_PATH, JSON.stringify(raw));
+    r = await post('/api/my-models', { route: { ...route, name: 'Renamed', enabled: false }, expectedVersion: 1 });
+    expect(r.status).toBe(200); expect((await r.json() as { route: unknown }).route).toMatchObject({ id: route.id, name: 'Renamed', enabled: false, version: 2 });
+    const disk = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')); expect(disk.policy.customPreserved).toBe('latest'); expect(disk.unrelated.value).toBe(42);
+    r = await post('/api/my-models', { route, expectedVersion: 1 }); expect(r.status).toBe(409);
+    r = await post('/api/my-models', { route: { ...route, id: 'my/bad', candidates: [{ ...candidate, accounts: { mode: 'ids', ids: ['missing'] } }] }, expectedVersion: null }); expect(r.status).toBe(400);
+    r = await post('/api/my-models', { route: { ...route, id: 'my/bad', candidates: [candidate, candidate] }, expectedVersion: null }); expect(r.status).toBe(400);
+    r = await post('/api/my-models', { route, expectedVersion: 2 }, 'https://example.com'); expect(r.status).toBe(403);
+    const jsonText = await (await fetch(base + '/api/my-models')).text(); expect(jsonText).not.toContain('SECRET_');
+    const page = await (await fetch(base + '/my-models')).text(); expect(page).toContain('我的模型');
+    const scripts = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)]; expect(scripts.length).toBeGreaterThan(0); for (const s of scripts) new Script(s[1]!);
+    r = await post('/api/my-models/preview', { route: { ...route, version: 1 }, protocol: 'messages', body: { model: route.id, messages: [{ role: 'user', content: 'hi' }], max_tokens: 100 } });
+    expect(r.status).toBe(200); const preview = await r.text(); expect(preview).not.toContain('SECRET_'); expect(JSON.parse(preview).plan.routeId).toBe(route.id);
+    r = await post('/api/my-models/preview', { route: { ...route, enabled: false, version: 2 }, protocol: 'messages', body: { model: route.id, messages: [{ role: 'user', content: 'hi' }] } });
+    expect((await r.json() as { plan: { skipped: Array<{ reason: string }> } }).plan.skipped[0]?.reason).toBe('route-disabled');
+    r = await post('/api/my-models', { route: { ...route, id: 'my/same', mode: 'same-model' }, expectedVersion: null }); expect(r.status).toBe(400);
+    const races = await Promise.all([post('/api/my-models', { route, expectedVersion: 2 }), post('/api/my-models', { route, expectedVersion: 2 })]);
+    expect(races.map(x => x.status).sort()).toEqual([200, 409]);
+    const stale = await loadConfig();
+    r = await post('/api/my-models', { route: { ...route, name: 'Concurrent update' }, expectedVersion: 3 }); expect(r.status).toBe(200);
+    stale.accounts[0]!.key = 'ROTATED_TEST_KEY';
+    await saveConfig(stale);
+    const after = await loadConfig();
+    expect(after.customRoutes?.[0]?.name).toBe('Concurrent update');
+    expect(after.accounts[0]?.key).toBe('ROTATED_TEST_KEY');
+    const refreshing = structuredClone(after.accounts[0]!);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const refresh = ensureChatGptToken(refreshing, { force: true, refresh: async () => { await gate; return { access_token: 'MOCK_ACCESS', refresh_token: 'MOCK_REFRESH' }; } });
+    r = await post('/api/my-models', { route: { ...route, name: 'While refreshing' }, expectedVersion: 4 }); expect(r.status).toBe(200);
+    release(); await refresh;
+    const refreshed = await loadConfig(); expect(refreshed.customRoutes?.[0]?.name).toBe('While refreshing'); expect(refreshed.accounts[0]?.oauth?.refreshToken).toBe('MOCK_REFRESH');
+    const tokenRaceAccount = structuredClone(refreshed.accounts[0]!);
+    let releaseRace!: () => void;
+    const raceGate = new Promise<void>(resolve => { releaseRace = resolve; });
+    const tokenRace = ensureChatGptToken(tokenRaceAccount, { force: true, refresh: async () => { await raceGate; return { access_token: 'RACE_ACCESS', refresh_token: 'RACE_REFRESH' }; } });
+    const newer = await loadConfig(); newer.accounts[0]!.oauth!.refreshToken = 'NEWER_REFRESH'; await saveConfig(newer);
+    releaseRace(); await expect(tokenRace).rejects.toThrow('account token changed');
+    expect((await loadConfig()).accounts[0]?.oauth?.refreshToken).toBe('NEWER_REFRESH');
+    const first = await loadConfig(), second = await loadConfig();
+    first.monitor.pollSec = 101; second.monitor.pollSec = 102;
+    await saveConfig(first); await expect(saveConfig(second)).rejects.toThrow('monitor.pollSec');
+    const staleAccount = await loadConfig();
+    const removing = await loadConfig(); removing.accounts = []; await saveConfig(removing);
+    staleAccount.accounts[0]!.label = 'stale';
+    await expect(saveConfig(staleAccount)).rejects.toThrow('account was deleted');
+    const { mutateConfig } = await import('../src/config');
+    await expect(mutateConfig(() => { throw new Error('test lock release'); })).rejects.toThrow('test lock release');
+    await mutateConfig(raw => { raw.monitor = { pollSec: 23 }; });
+    expect((await loadConfig()).monitor.pollSec).toBe(23);
+    const modulePath = join(import.meta.dir, '../src/config.ts');
+    const script = `const {mutateConfig}=await import(${JSON.stringify(modulePath)}); await mutateConfig(async c=>{const n=c.monitor.pollSec;await new Promise(r=>setTimeout(r,100));c.monitor.pollSec=n+1});`;
+    const children = [0, 1].map(() => Bun.spawn([process.execPath, '-e', script], { env: { ...process.env, HOME: home, OPENSELECT_DB_PATH: process.env.OPENSELECT_DB_PATH }, stdout: 'ignore', stderr: 'ignore' }));
+    expect(await Promise.all(children.map(p => p.exited))).toEqual([0, 0]);
+    expect((await loadConfig()).monitor.pollSec).toBe(25);
+  } finally { dash.stop(); }
+});

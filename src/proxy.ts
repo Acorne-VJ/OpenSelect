@@ -1,34 +1,36 @@
-import { detectClient } from "./client";
-import { tracedFetch, withRequestTrace } from "./request_trace";
-import { buildRoutingPlan } from "./route_plan";
 import {
+  type Catalog,
   familyFromPath,
   isFreeFirstEligible,
   isFreeModel,
   loadCatalog,
+  loadLocalCatalog,
   stripVersionPrefix,
-  type Catalog,
 } from "./catalog";
-import { logRequest, updateRequestContentTiming, updateRequestDuration, updateRequestTokens } from "./db";
-import { eligibility, pickAccount, type PolicyDecision } from "./policy";
-import { parseTokenUsage, tapUsageStream } from "./tokens";
-import { deepSeekFallbackRoute, resolveProviderRoute } from "./providers";
-import { handleProviderRequest } from "./provider_proxy";
+import { detectClient } from "./client";
 import { codingAutoOrder } from "./coding_auto";
-import { capabilityRejections, requestRequirements, ROUTE_CAPABILITIES } from "./route_capabilities";
-import { handleDeepSeekTool } from "./tools";
-import type { Runtime } from "./state";
+import { observePayloadAnatomy } from "./context_anatomy";
+import { addActiveTailSavedTokens } from "./context_anatomy_carrier";
+import { buildGeminiAutoRoute, buildGptAutoRoute, executeCustomRoute } from "./custom_route_execution";
+import { logRequest, updateRequestContentTiming, updateRequestDuration, updateRequestTokens } from "./db";
 import {
-  zenComplete,
-  listZenModels,
-  isZenModelId,
-  zenChain,
-  zenDeniedUntil,
-  zenDenyMap,
-  zenNoteFailure,
-  zenOutageRemaining,
-  zenMarkOutage,
-} from "./zen.js";
+  anthropicToGeminiRequest,
+  geminiResponseToAnthropicMessage,
+  geminiSseToAnthropicStream,
+  normalizeGoogleTokenUsage,
+  UnsupportedGeminiContentError,
+} from "./google_api";
+import { eligibility, type PolicyDecision, pickAccount } from "./policy";
+import { handleProviderRequest } from "./provider_proxy";
+import { deepSeekFallbackRoute, GEMINI_AUTO_ID, GPT_AUTO_ID, resolveProviderRoute } from "./providers";
+import { observeRequestContext, setCustomRouteTraceMetadata, tracedFetch, withRequestTrace } from "./request_trace";
+import { capabilityRejections, ROUTE_CAPABILITIES, requestRequirements } from "./route_capabilities";
+import { buildRoutingPlan } from "./route_plan";
+import type { Runtime } from "./state";
+import { applyCacheSafeTailGuard, extractClientSessionFromBody, resolveTokenOptimizer } from "./token_optimizer";
+import { parseTokenUsage, tapUsageStream } from "./tokens";
+import { handleDeepSeekTool } from "./tools";
+import { traceContext } from "./trace_context";
 import {
   anthropicError,
   chatSseToAnthropicStream,
@@ -36,9 +38,27 @@ import {
   translateAnthropicRequest,
   translateChatCompletion,
   translateOpenAiError,
+  UnsupportedChatContentError,
 } from "./translate";
+import {
+  anthropicToResponses,
+  responsesSseToAnthropicStream,
+  responseToAnthropicMessage,
+  UnsupportedResponsesContentError,
+} from "./translate_responses";
 import type { Family } from "./types";
 import { parseRetryAfter, truncate } from "./util";
+import {
+  isZenModelId,
+  listZenModels,
+  zenChain,
+  zenComplete,
+  zenDeniedUntil,
+  zenDenyMap,
+  zenMarkOutage,
+  zenNoteFailure,
+  zenOutageRemaining,
+} from "./zen.js";
 
 const FAMILY_PREFIX: Record<Family, string> = {
   openai: "/openai/v1",
@@ -51,6 +71,7 @@ const REQ_STRIP = new Set([
   "host",
   // OpenSelect 内部控制头：不转发到上游
   "x-openselect-client",
+  "x-openselect-project",
   "authorization",
   "x-api-key", // anthropic family auth — replaced per-account
   "x-goog-api-key", // google family auth — replaced per-account
@@ -88,6 +109,8 @@ const RESP_STRIP = new Set([
 const FREE_MODEL_DENY_TTL_MS = 15 * 60 * 1000;
 /** 裸 429（无 limitName / retry-after）多为瞬时并发/RPM 限流：只做 3s 短冷却，不写 60s 模型负缓存 */
 const BARE_429_COOLDOWN_MS = 3_000;
+/** 网络/首字节前断流多为瞬时 TLS/连接抖动：冷却上限对齐 5xx（60s），避免单次抖动把可用账号锁死 5 分钟 */
+const NETWORK_ERROR_MAX_COOLDOWN_SEC = 60;
 /** Claude Code 的 [1m]/[200k] 是上下文窗口提示，不是模型 ID；转发上游前剥掉。 */
 const CONTEXT_SUFFIX_RE = /\[(?:1m|200k|400k|500k)\]/gi;
 /** 预检阈值：低于 DeepSeek 1,048,576 上限，留 tokenizer/工具 schema 误差。 */
@@ -165,7 +188,7 @@ function sseStream(
       async start(controller) {
         const encoder = new TextEncoder();
         const queue: string[] = [];
-        let closed = false;
+        const closed = false;
         const yield_ = (chunk: string) => {
           queue.push(chunk);
           // 尝试立即冲刷
@@ -265,9 +288,27 @@ function synthesizeSession(req: Request): string {
 /** Unified model list for standard clients (OpenAI/Anthropic both use GET /v1/models).
  *  Served locally from the catalog — no upstream request, includes free-model markers.
  *  Also includes zen free models (served via local opencode server /generate). */
-async function modelsResponse(catalog: Catalog, id: string | null): Promise<Response> {
+async function modelsResponse(
+  catalog: Catalog,
+  id: string | null,
+  routes: Runtime["config"]["customRoutes"] = [],
+): Promise<Response> {
   const now = Math.floor(Date.now() / 1000);
-  const entry = (mid: string, info: Catalog["models"][string] | { name: string; family: "openai"; free: true }): Record<string, unknown> => ({
+  const custom = routes
+    .filter((route) => route.enabled)
+    .map((route) => ({
+      id: route.id,
+      object: "model",
+      type: "model",
+      created: now,
+      created_at: new Date(now * 1000).toISOString(),
+      owned_by: "openselect",
+      display_name: route.name,
+    }));
+  const entry = (
+    mid: string,
+    info: Catalog["models"][string] | { name: string; family: "openai"; free: true },
+  ): Record<string, unknown> => ({
     id: mid,
     object: "model",
     type: "model",
@@ -280,6 +321,8 @@ async function modelsResponse(catalog: Catalog, id: string | null): Promise<Resp
     ...("inputModalities" in info && info.inputModalities ? { input_modalities: info.inputModalities } : {}),
   });
   if (id) {
+    const logical = custom.find((route) => route.id === id);
+    if (logical) return jsonResponse(200, logical);
     const info = catalog.models[id];
     if (info) return jsonResponse(200, entry(id, info));
     // zen 模型不在 catalog.models 里，但可能在 zen 列表里
@@ -288,7 +331,7 @@ async function modelsResponse(catalog: Catalog, id: string | null): Promise<Resp
     if (z) return jsonResponse(200, entry(z.id, { name: z.name, family: "openai", free: true }));
     return jsonResponse(404, { error: { type: "not_found_error", message: `model ${id} not found` } });
   }
-  const data = Object.keys(catalog.models).map((mid) => entry(mid, catalog.models[mid]!));
+  const data = [...Object.keys(catalog.models).map((mid) => entry(mid, catalog.models[mid]!)), ...custom];
   // 添加 zen 免费模型
   const zen = await listZenModels();
   for (const z of zen) {
@@ -303,6 +346,38 @@ async function modelsResponse(catalog: Catalog, id: string | null): Promise<Resp
   });
 }
 
+function geminiModelsResponse(rt: Runtime, catalog: Catalog): Response {
+  // This is a configured capability snapshot, not a live quota or health check.
+  const hasGoAccount = rt.config.accounts.some((account) => account.integration === "opencode-go" && account.enabled);
+  const hasGoogleApi = rt.config.accounts.some((account) => account.integration === "google-api" && account.enabled);
+  const models: Array<{ name: string; displayName: string }> = [];
+  if (hasGoAccount)
+    for (const [id, info] of Object.entries(catalog.models)) {
+      if (info.family !== "google" || (info.provider && info.provider !== "opencode-go")) continue;
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || stripContextSuffix(id) !== id) continue;
+      // The generator resolves these before the generic Google account pool.
+      if (rt.config.customRoutes?.some((route) => route.id === id) || resolveProviderRoute(id)) continue;
+      if (isZenModelId(id) && rt.config.zen?.enabled !== false) continue;
+      models.push({ name: `models/${id}`, displayName: info.name });
+    }
+  if (hasGoogleApi) {
+    const seen = new Set(models.map((m) => m.name));
+    for (const [id, info] of Object.entries(catalog.models)) {
+      if (info.provider !== "google") continue;
+      const slug = info.upstreamModel ?? id.replace(/^google\//, "");
+      if (!slug || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug)) continue;
+      const fullName = `models/${slug}`;
+      if (seen.has(fullName)) continue;
+      seen.add(fullName);
+      models.push({ name: fullName, displayName: info.name });
+    }
+  }
+  // Limits and supported methods are not present in ModelInfo; do not invent them.
+  const response = jsonResponse(200, { models });
+  response.headers.set("x-openselect-catalog-source", "snapshot");
+  return response;
+}
+
 /** zen 免费层直通：把请求转给本地 opencode server 的 /generate（带候选链与负缓存） */
 
 interface ZenParsed {
@@ -312,12 +387,21 @@ interface ZenParsed {
   isMessages: boolean;
 }
 
-function zenParseRequest(normPath: string, bodyBuf: ArrayBuffer | null, fallThrough = false): ZenParsed | Response | null {
+function zenParseRequest(
+  normPath: string,
+  bodyBuf: ArrayBuffer | null,
+  fallThrough = false,
+): ZenParsed | Response | null {
   const isMessages = normPath === "/messages" || normPath === "/v1/messages";
   const isChat = normPath === "/chat/completions" || normPath === "/v1/chat/completions";
   const isResponses = normPath === "/responses" || normPath === "/v1/responses";
   if (!isMessages && !isChat && !isResponses) {
-    return jsonResponse(400, { error: { type: "invalid_request_error", message: "zen 模型仅支持 /v1/chat/completions /v1/messages /v1/responses" } });
+    return jsonResponse(400, {
+      error: {
+        type: "invalid_request_error",
+        message: "zen 模型仅支持 /v1/chat/completions /v1/messages /v1/responses",
+      },
+    });
   }
   let prompt = "";
   let stream = false;
@@ -368,15 +452,24 @@ function zenBuildResponse(parsed: ZenParsed, modelId: string, text: string): Res
     if (parsed.stream) {
       return sseStream(async function* (yield_: (chunk: string) => void) {
         yield_(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: resp })}\n\n`);
-        yield; yield_(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+        yield;
+        yield_(
+          `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+        );
         yield;
         for (const w of text.split(/(\s+)/)) {
-          yield_(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: w } })}\n\n`);
+          yield_(
+            `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: w } })}\n\n`,
+          );
           yield;
         }
         yield_(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
-        yield; yield_(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" } })}\n\n`);
-        yield; yield_(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+        yield;
+        yield_(
+          `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" } })}\n\n`,
+        );
+        yield;
+        yield_(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
       });
     }
     return jsonResponse(200, resp);
@@ -391,14 +484,21 @@ function zenBuildResponse(parsed: ZenParsed, modelId: string, text: string): Res
   };
   if (parsed.stream) {
     return sseStream(async function* (yield_: (chunk: string) => void) {
-      yield_(`data: ${JSON.stringify({ ...completion, choices: [{ ...completion.choices[0], delta: { role: "assistant" }, finish_reason: null }] })}\n\n`);
+      yield_(
+        `data: ${JSON.stringify({ ...completion, choices: [{ ...completion.choices[0], delta: { role: "assistant" }, finish_reason: null }] })}\n\n`,
+      );
       yield;
       for (const w of text.split(/(\s+)/)) {
-        yield_(`data: ${JSON.stringify({ ...completion, choices: [{ ...completion.choices[0], delta: { content: w }, finish_reason: null }] })}\n\n`);
+        yield_(
+          `data: ${JSON.stringify({ ...completion, choices: [{ ...completion.choices[0], delta: { content: w }, finish_reason: null }] })}\n\n`,
+        );
         yield;
       }
-      yield_(`data: ${JSON.stringify({ ...completion, choices: [{ ...completion.choices[0], delta: {}, finish_reason: "stop" }] })}\n\n`);
-      yield; yield_("data: [DONE]\n\n");
+      yield_(
+        `data: ${JSON.stringify({ ...completion, choices: [{ ...completion.choices[0], delta: {}, finish_reason: "stop" }] })}\n\n`,
+      );
+      yield;
+      yield_("data: [DONE]\n\n");
     });
   }
   return jsonResponse(200, completion);
@@ -540,6 +640,26 @@ function stripContextSuffix(id: string): string {
   return id.replace(CONTEXT_SUFFIX_RE, "");
 }
 
+/** Remove only the Google client query credential, without changing the inbound URL. */
+function googleUpstreamSearch(url: URL): string {
+  const query = new URL(url.href).search;
+  if (!query) return "";
+  const kept = query
+    .slice(1)
+    .split("&")
+    .filter((part) => {
+      const equals = part.indexOf("=");
+      const name = equals < 0 ? part : part.slice(0, equals);
+      try {
+        const decoded = decodeURIComponent(name.replace(/\+/g, " "));
+        return decoded !== "key" && decoded !== "$key";
+      } catch {
+        return true;
+      }
+    });
+  return kept.length ? `?${kept.join("&")}` : "";
+}
+
 /** 把上游 context-length 400 转成 Claude Code 能识别的 Anthropic 「prompt is too long」。 */
 function contextOverflowMessage(text: string): string | null {
   const m =
@@ -554,11 +674,30 @@ function contextOverflowMessage(text: string): string | null {
   return `prompt is too long: ${prompt} tokens > ${max} maximum; run /compact or reduce context`;
 }
 
-export async function handleProxyRequest(rt: Runtime, req: Request, opts?: { disableFreeRouting?: boolean; originalRequestedModel?: string; allowedAccountIds?: Set<string> }): Promise<Response> {
+export async function handleProxyRequest(
+  rt: Runtime,
+  req: Request,
+  opts?: {
+    disableFreeRouting?: boolean;
+    originalRequestedModel?: string;
+    allowedAccountIds?: Set<string>;
+    customExecution?: boolean;
+  },
+): Promise<Response> {
   return withRequestTrace(req, () => handleProxyRequestInner(rt, req, opts));
 }
 
-async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disableFreeRouting?: boolean; originalRequestedModel?: string; allowedAccountIds?: Set<string> }): Promise<Response> {
+async function handleProxyRequestInner(
+  rt: Runtime,
+  req: Request,
+  opts?: {
+    disableFreeRouting?: boolean;
+    originalRequestedModel?: string;
+    allowedAccountIds?: Set<string>;
+    customExecution?: boolean;
+    skipGoogleApiDirect?: boolean;
+  },
+): Promise<Response> {
   const started = Date.now();
   const url = new URL(req.url);
 
@@ -568,15 +707,19 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
 
   // 标准客户端（Claude Code / OpenAI SDK）统一模型清单：本地返回，不触发上游请求
   const normPath = stripVersionPrefix(url.pathname);
+  if (req.method === "GET" && url.pathname === "/v1beta/models") {
+    const hasGoogleApi = rt.config.accounts.some((a) => a.integration === "google-api" && a.enabled);
+    return geminiModelsResponse(rt, hasGoogleApi ? await loadCatalog() : await loadLocalCatalog());
+  }
   if (req.method === "GET" && normPath === "/models") {
-    return modelsResponse(await loadCatalog(), null);
+    return modelsResponse(await loadCatalog(), null, rt.config.customRoutes);
   }
   // 单模型查询仅拦截标准 /v1 前缀路径（Claude Code / OpenAI SDK）；无前缀 /models/<id> 保持既有家族路由
   // （google /v1beta 等），不被本地清单劫持；同时排除 google 方法后缀（:generateContent / :streamGenerateContent）。
   if (req.method === "GET" && url.pathname.startsWith("/v1/models/") && !normPath.includes(":")) {
     const catalog = await loadCatalog();
     const id = decodeURIComponent(normPath.slice("/models/".length));
-    return modelsResponse(catalog, id); // 目录内返回条目；未知模型本地 404（不触发上游请求）
+    return modelsResponse(catalog, id, rt.config.customRoutes); // 目录内返回条目；未知模型本地 404（不触发上游请求）
   }
 
   if (req.method === "POST" && (normPath === "/tools/search" || normPath === "/tools/fetch")) {
@@ -588,9 +731,10 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
   const isCountTokens = family === "anthropic" && normPath === "/messages/count_tokens";
   const isOpenAiBodyModel = normPath === "/chat/completions" || normPath === "/responses";
   /** 用户配置的免费优先候选（有序） */
-  const freeFirstList = !opts?.disableFreeRouting && Array.isArray(rt.config.policy.freeFirst) ? rt.config.policy.freeFirst : [];
+  const freeFirstList =
+    !opts?.disableFreeRouting && Array.isArray(rt.config.policy.freeFirst) ? rt.config.policy.freeFirst : [];
   /** 免费模型三态：off 不替换 / first 先免费后付费 / fallback 先付费、付费全挂才用免费 */
-  const freeMode = opts?.disableFreeRouting ? "off" : rt.config.policy.freeFirstMode ?? "first";
+  const freeMode = opts?.disableFreeRouting ? "off" : (rt.config.policy.freeFirstMode ?? "first");
 
   // Buffer the body once — required for retries and model detection. Bounded to guard memory.
   let bodyBuf: ArrayBuffer | null = null;
@@ -605,7 +749,18 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
     }
   }
 
+  const optCfg = resolveTokenOptimizer(rt.config.policy.tokenOptimizer);
+  let tailSavedOnReq = 0;
+  if (optCfg.tailGuard && bodyBuf && bodyBuf.byteLength > 0 && !isCountTokens && !opts?.customExecution) {
+    const tg = applyCacheSafeTailGuard(bodyBuf, url.pathname, optCfg.tailGuardMaxTokens);
+    if (tg.triggered && tg.bodyBuf) {
+      bodyBuf = tg.bodyBuf;
+      tailSavedOnReq = tg.savedTokens;
+    }
+  }
+
   let model: string | null = null;
+  let bodyExtractedSession: string | null = null;
   /** 原始请求 JSON（用于免费优先时改写 model 字段）；非 JSON 请求体为 null */
   let parsedReqBody: Record<string, unknown> | null = null;
   // /v1/messages 没有路径模型；超过 2MB 也要解析（Claude Code 截图/长上下文常见）。
@@ -613,10 +768,14 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
   if (
     bodyBuf &&
     bodyBuf.byteLength > 0 &&
-    (bodyBuf.byteLength < 2_000_000 || isMessages || isCountTokens || isOpenAiBodyModel)
+    (bodyBuf.byteLength < 2_000_000 || isMessages || isCountTokens || isOpenAiBodyModel || family === "google")
   ) {
     try {
       const j = JSON.parse(new TextDecoder().decode(bodyBuf)) as { model?: unknown };
+      observeRequestContext(j, url.pathname);
+      observePayloadAnatomy(j, url.pathname);
+      if (tailSavedOnReq > 0) addActiveTailSavedTokens(tailSavedOnReq);
+      bodyExtractedSession = extractClientSessionFromBody(j);
       if (typeof j?.model === "string") model = stripContextSuffix(j.model);
       // 仅在需要改写模型（免费优先）时保留解析结果，避免大请求体常驻堆内存
       if (freeFirstList.length > 0) parsedReqBody = j as Record<string, unknown>;
@@ -629,6 +788,40 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
     if (m) model = stripContextSuffix(decodeURIComponent(m[1]));
   }
 
+  const customRoute = rt.config.customRoutes?.find((route) => route.id === model);
+  if (customRoute || model === GPT_AUTO_ID || model === GEMINI_AUTO_ID) {
+    if (isCountTokens) {
+      let parsed: unknown = {};
+      if (bodyBuf && bodyBuf.byteLength > 0) {
+        try {
+          parsed = JSON.parse(new TextDecoder().decode(bodyBuf));
+        } catch {
+          return jsonResponse(400, anthropicError("invalid_request_error", "request body must be JSON"));
+        }
+      }
+      return jsonResponse(200, countTokensResponse(parsed));
+    }
+    const targetRoute =
+      customRoute ??
+      (model === GEMINI_AUTO_ID
+        ? buildGeminiAutoRoute(rt, await loadCatalog())
+        : buildGptAutoRoute(rt, await loadCatalog()));
+    return executeCustomRoute(
+      rt,
+      req,
+      bodyBuf,
+      targetRoute,
+      async (snapshotRt, child, accountId, logicalId) =>
+        handleProxyRequest(snapshotRt, child, {
+          disableFreeRouting: true,
+          originalRequestedModel: logicalId,
+          allowedAccountIds: new Set([accountId]),
+          customExecution: true,
+        }),
+      customRoute ? undefined : { allowBuiltinId: true },
+    );
+  }
+
   const catalog = await loadCatalog();
   let free = isFreeModel(catalog, model);
   let modelInfo = model ? catalog.models[model] : undefined;
@@ -638,80 +831,243 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
   // Only coding-auto uses the user-configured provider sequence. A missing setting
   // preserves the historic chain; an invalid explicit setting fails closed.
   if (model === "coding-auto" && (isMessages || isCountTokens)) {
+    setCustomRouteTraceMetadata("coding-auto", 1);
+    const codingClient = detectClient(req, url.pathname);
+    const rawSessionId =
+      req.headers.get("x-opencode-session") ?? req.headers.get("x-session-id") ?? bodyExtractedSession;
+    const logCodingAutoError = (status: number, error: string, accountId = "-") => {
+      logRequest({
+        ts: started,
+        sessionId: rawSessionId ?? req.headers.get("x-session-affinity") ?? synthesizeSession(req),
+        model: "coding-auto",
+        family,
+        accountId,
+        status,
+        attempts: traceContext.getStore()?.attempts ?? 0,
+        latencyMs: Date.now() - started,
+        error: truncate(error, 300),
+        path: url.pathname,
+        client: codingClient,
+      });
+    };
     const configuredOrder = codingAutoOrder(rt.config.policy.codingAutoOrder);
-    if (!configuredOrder.length) return jsonResponse(503, anthropicError("openselect_route_config", "coding-auto 线路配置无效或为空"));
+    if (!configuredOrder.length) {
+      const errMsg = "coding-auto 线路配置无效或为空";
+      logCodingAutoError(503, errMsg);
+      return jsonResponse(503, anthropicError("openselect_route_config", errMsg));
+    }
     let requestBody: Record<string, unknown>;
-    try { requestBody = JSON.parse(new TextDecoder().decode(bodyBuf!)) as Record<string, unknown>; }
-    catch { return jsonResponse(400, anthropicError("invalid_request_error", "request body must be JSON")); }
+    try {
+      requestBody = JSON.parse(new TextDecoder().decode(bodyBuf!)) as Record<string, unknown>;
+    } catch {
+      return jsonResponse(400, anthropicError("invalid_request_error", "request body must be JSON"));
+    }
     let requirements: ReturnType<typeof requestRequirements>;
-    try { requirements = requestRequirements(requestBody, req.headers.get("x-openselect-context-window")); }
-    catch (error) { return jsonResponse(400, anthropicError("invalid_request_error", String(error))); }
-    const plan = buildRoutingPlan(rt, requirements, detectClient(req, url.pathname), req.headers.get("x-opencode-session") ?? req.headers.get("x-session-id"), true);
+    try {
+      requirements = requestRequirements(requestBody, req.headers.get("x-openselect-context-window"));
+    } catch (error) {
+      return jsonResponse(400, anthropicError("invalid_request_error", String(error)));
+    }
+    const plan = buildRoutingPlan(rt, requirements, codingClient, rawSessionId, true);
     const order = plan.executionOrder;
     if (!order.length) {
-      const details = configuredOrder.map((step) => step + ": " + capabilityRejections(ROUTE_CAPABILITIES[step], requirements).join("、")).join("；");
+      const details = configuredOrder
+        .map((step) => step + ": " + capabilityRejections(ROUTE_CAPABILITIES[step], requirements).join("、"))
+        .join("；");
       const error = "已选 coding-auto 线路均不满足请求能力：" + details + "。实际上下文占用及供应商容量仍须上游验证。";
-      logRequest({ ts: started, sessionId: req.headers.get("x-opencode-session") ?? req.headers.get("x-session-id"),
-        model: "coding-auto", family, accountId: "", status: 400, attempts: 0, latencyMs: Date.now() - started,
-        error, path: url.pathname, client: detectClient(req, url.pathname) });
+      logCodingAutoError(400, error, "");
       return jsonResponse(400, anthropicError("openselect_unsupported_capability", error));
     }
     const run = async (index: number): Promise<Response> => {
       const step = order[index]!;
       const next = index + 1 < order.length ? () => run(index + 1) : undefined;
       if (step === "opencode") {
-        const strict = rt.config.policy.codingAutoOrder !== undefined || !!(rt.config.policy.routingMode && rt.config.policy.routingMode !== "manual");
-        const available = new Set(plan.rows.find((r) => r.route === "opencode")?.accounts.filter((a) => a.eligible).map((a) => a.id));
+        const strict =
+          rt.config.policy.codingAutoOrder !== undefined ||
+          !!(rt.config.policy.routingMode && rt.config.policy.routingMode !== "manual");
+        const latestPlan = index > 0 ? buildRoutingPlan(rt, requirements, codingClient, rawSessionId) : plan;
+        const available = new Set(
+          latestPlan.rows
+            .find((r) => r.route === "opencode")
+            ?.accounts.filter((a) => a.eligible)
+            .map((a) => a.id),
+        );
         // Explicitly configured routes must not retry a drained account merely
         // because the generic pool has a last-resort selection policy.
         if (strict) {
-          if (!available.size) return next ? next() : jsonResponse(503, anthropicError("openselect_provider_unavailable", "OpenCode Go 暂无符合阈值及模型要求的账号"));
+          if (!available.size) {
+            if (next) return next();
+            const summary = order
+              .map((routeStep) => {
+                const row = latestPlan.rows.find((r) => r.route === routeStep);
+                if (!row?.accounts.length) return `${routeStep}: no-account`;
+                const counts = new Map<string, number>();
+                for (const acc of row.accounts) {
+                  if (!acc.eligible) counts.set(acc.reason, (counts.get(acc.reason) ?? 0) + 1);
+                }
+                const detail =
+                  [...counts.entries()].map(([reason, n]) => (n > 1 ? `${reason}×${n}` : reason)).join(",") ||
+                  "unavailable";
+                return `${routeStep}: ${detail}`;
+              })
+              .join("；");
+            const errMsg = summary
+              ? `OpenCode Go 暂无符合阈值及模型要求的账号（${summary}）`
+              : "OpenCode Go 暂无符合阈值及模型要求的账号";
+            logCodingAutoError(503, errMsg);
+            return jsonResponse(503, anthropicError("openselect_provider_unavailable", errMsg));
+          }
         }
         const headers = new Headers(req.headers);
         headers.delete("content-length");
         headers.set("x-openselect-no-deepseek-fallback", "1");
-        const child = new Request(req.url, { method: req.method, headers, body: rewriteBodyModel(bodyBuf, "deepseek-v4.1-flash") });
-        const response = await handleProxyRequest(rt, child, { disableFreeRouting: strict || requirements.imageSources.length > 0 || requirements.thinking !== "unspecified", originalRequestedModel: "coding-auto",allowedAccountIds:strict?available:undefined });
+        const child = new Request(req.url, {
+          method: req.method,
+          headers,
+          body: rewriteBodyModel(bodyBuf, "deepseek-v4.1-flash"),
+        });
+        const response = await handleProxyRequest(rt, child, {
+          disableFreeRouting: strict || requirements.imageSources.length > 0 || requirements.thinking !== "unspecified",
+          originalRequestedModel: "coding-auto",
+          allowedAccountIds: strict ? available : undefined,
+        });
         if (!next || response.status < 400 || response.status === 400 || response.status === 413) return response;
-        try { await response.body?.cancel(); } catch { /* best effort */ }
+        try {
+          await response.body?.cancel();
+        } catch {
+          /* best effort */
+        }
         return next();
       }
-      const aliases = { zai: "zai/glm-5.3-flash", minimax: "minimax/MiniMax-M3.1-Flash", deepseek: "deepseek/deepseek-flash" } as const;
+      const aliases = {
+        zai: "zai/glm-5.3-flash",
+        minimax: "minimax/MiniMax-M3.1-Flash",
+        opendesign: "opendesign/deepseek-v4.1-flash",
+        deepseek: "deepseek/deepseek-flash",
+      } as const;
       const route = resolveProviderRoute(aliases[step]);
-      if (!route) return jsonResponse(503, anthropicError("openselect_route_config", "coding-auto 线路配置无效"));
-      // Keep adjacent Z.ai and MiniMax in one provider chain so failover logging is retained.
+      if (!route) {
+        const errMsg = "coding-auto 线路配置无效";
+        logCodingAutoError(503, errMsg);
+        return jsonResponse(503, anthropicError("openselect_route_config", errMsg));
+      }
+      // Keep adjacent direct providers (Z.ai / MiniMax / OpenDesign) in one provider chain so failover logging is retained.
       if (step !== "deepseek" && next && order[index + 1] !== "opencode" && order[index + 1] !== "deepseek") {
-        const following = resolveProviderRoute(aliases[order[index + 1] as "zai" | "minimax"]);
+        const following = resolveProviderRoute(aliases[order[index + 1] as "zai" | "minimax" | "opendesign"]);
         if (following) route.candidates.push(...following.candidates);
         const after = index + 2 < order.length ? () => run(index + 2) : undefined;
-        return handleProviderRequest({ req, url, bodyBuf, requestedModel: model!, route: { ...route, strict: false }, rt, fallback: after });
+        return handleProviderRequest({
+          req,
+          url,
+          bodyBuf,
+          requestedModel: model!,
+          route: { ...route, strict: false },
+          rt,
+          fallback: after,
+        });
       }
-      return handleProviderRequest({ req, url, bodyBuf, requestedModel: model!, route: { ...route, strict: false }, rt, fallback: next, allowFallbackOnly: step === "deepseek" });
+      return handleProviderRequest({
+        req,
+        url,
+        bodyBuf,
+        requestedModel: model!,
+        route: { ...route, strict: false },
+        rt,
+        fallback: next,
+        allowFallbackOnly: step === "deepseek",
+      });
     };
     const response = await run(0);
     const skipped = configuredOrder.filter((step) => !order.includes(step));
     if (!skipped.length) return response;
     const headers = new Headers(response.headers);
     // Report capability filtering even when another candidate ultimately succeeds.
-    headers.set("x-openselect-skipped-routes", encodeURIComponent(JSON.stringify(skipped.map((step) => ({
-      route: step, reasons: capabilityRejections(ROUTE_CAPABILITIES[step], requirements),
-    })))));
+    headers.set(
+      "x-openselect-skipped-routes",
+      encodeURIComponent(
+        JSON.stringify(
+          skipped.map((step) => ({
+            route: step,
+            reasons: capabilityRejections(ROUTE_CAPABILITIES[step], requirements),
+          })),
+        ),
+      ),
+    );
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
   }
 
   // 直连供应商与 coding-auto：Anthropic Messages 原生透传。
   // Command Code 同时支持 OpenAI chat/responses；Ollama 由 provider_proxy 做 Anthropic→chat 翻译。
-  const providerRoute = resolveProviderRoute(model);
+  const providerRoute = opts?.customExecution ? null : resolveProviderRoute(model);
+  if (
+    providerRoute?.candidates[0]?.provider === "chatgpt" &&
+    stripVersionPrefix(url.pathname) === "/chat/completions"
+  ) {
+    return jsonResponse(
+      400,
+      anthropicError(
+        "invalid_request_error",
+        `模型 ${model} 走 ChatGPT 订阅，支持 /v1/responses 与 Anthropic /v1/messages，暂不支持 /v1/chat/completions。`,
+      ),
+    );
+  }
+  if (providerRoute?.candidates[0]?.provider === "google" && stripVersionPrefix(url.pathname) === "/responses") {
+    return jsonResponse(
+      400,
+      anthropicError(
+        "invalid_request_error",
+        `模型 ${model} 走 Google 官方 API，支持原生 /v1beta、/v1/chat/completions 与 Anthropic /v1/messages，暂不支持 /v1/responses。`,
+      ),
+    );
+  }
+  if (
+    !providerRoute &&
+    !opts?.customExecution &&
+    !opts?.skipGoogleApiDirect &&
+    family === "google" &&
+    req.method === "POST" &&
+    model &&
+    /:(generateContent|streamGenerateContent|countTokens)$/.test(normPath) &&
+    rt.config.accounts.some((a) => a.integration === "google-api" && a.enabled) &&
+    (Boolean(catalog.models[`google/${model}`]) || model.startsWith("gemini-"))
+  ) {
+    const hasGoGoogleFallback = Boolean(
+      catalog.models[model]?.family === "google" &&
+        rt.config.accounts.some((a) => a.integration === "opencode-go" && a.enabled),
+    );
+    return handleProviderRequest({
+      req,
+      url,
+      bodyBuf,
+      requestedModel: model,
+      route: {
+        id: `google/${model}`,
+        strict: !hasGoGoogleFallback,
+        candidates: [{ provider: "google", model, effort: "high" }],
+      },
+      rt,
+      fallback: hasGoGoogleFallback
+        ? () =>
+            handleProxyRequestInner(rt, req, {
+              ...opts,
+              skipGoogleApiDirect: true,
+            })
+        : undefined,
+    });
+  }
   if (providerRoute) {
     const providerOpenAi = providerRoute.candidates.some(
-      (c) => c.provider === "commandcode" || c.provider === "ollama",
+      (c) => c.provider === "commandcode" || c.provider === "ollama" || c.provider === "chatgpt",
     );
-    if (!isMessages && !isCountTokens && !providerOpenAi) {
+    const providerGoogle =
+      providerRoute.candidates.some((c) => c.provider === "google") &&
+      (family === "google" || normPath === "/chat/completions");
+    if (!isMessages && !isCountTokens && !providerOpenAi && !providerGoogle) {
       return jsonResponse(
         400,
         anthropicError(
           "invalid_request_error",
-          `模型 ${model} 目前仅支持 Anthropic /v1/messages；请改用 Z.ai / MiniMax / DeepSeek 或 Command Code 的 OpenAI 兼容端点。`,
+          `模型 ${model} 目前仅支持 Anthropic /v1/messages；请改用 Z.ai / MiniMax / DeepSeek / Google 官方或 Command Code 的 OpenAI 兼容端点。`,
         ),
       );
     }
@@ -722,42 +1078,41 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
       requestedModel: model!,
       route: providerRoute,
       rt,
-      fallback:
-        providerRoute.strict
-          ? undefined
-          : async () => {
-              const fallbackModel = "deepseek-v4.1-flash";
-              const headers = new Headers(req.headers);
-              headers.delete("content-length");
-              // 由 coding-auto 自己负责 DeepSeek 官方最后一层，避免 generic 路径抢先落 DeepSeek 丢日志
-              headers.set("x-openselect-no-deepseek-fallback", "1");
-              const newReq = new Request(req.url, {
-                method: req.method,
-                headers,
-                body: rewriteBodyModel(bodyBuf, fallbackModel),
-              });
-              const r = await handleProxyRequest(rt, newReq);
-              // DeepSeek 官方只做最后一层：opencode 也不可用时才使用。
-              // 403/404/401/429/5xx（包括 opencode.ai 的 Cloudflare 1010）都继续兜底；
-              // 只有明确的客户端请求错误 400/413 不重试。
-              if (r.status < 400 || r.status === 400 || r.status === 413) return r;
-              try {
-                await r.body?.cancel();
-              } catch {
-                /* ignore */
-              }
-              const dsRoute = resolveProviderRoute("deepseek/deepseek-flash");
-              if (!dsRoute) return r;
-              return handleProviderRequest({
-                req,
-                url,
-                bodyBuf,
-                requestedModel: "coding-auto",
-                route: dsRoute,
-                rt,
-                allowFallbackOnly: true,
-              });
-            },
+      fallback: providerRoute.strict
+        ? undefined
+        : async () => {
+            const fallbackModel = "deepseek-v4.1-flash";
+            const headers = new Headers(req.headers);
+            headers.delete("content-length");
+            // 由 coding-auto 自己负责 DeepSeek 官方最后一层，避免 generic 路径抢先落 DeepSeek 丢日志
+            headers.set("x-openselect-no-deepseek-fallback", "1");
+            const newReq = new Request(req.url, {
+              method: req.method,
+              headers,
+              body: rewriteBodyModel(bodyBuf, fallbackModel),
+            });
+            const r = await handleProxyRequest(rt, newReq);
+            // DeepSeek 官方只做最后一层：opencode 也不可用时才使用。
+            // 403/404/401/429/5xx（包括 opencode.ai 的 Cloudflare 1010）都继续兜底；
+            // 只有明确的客户端请求错误 400/413 不重试。
+            if (r.status < 400 || r.status === 400 || r.status === 413) return r;
+            try {
+              await r.body?.cancel();
+            } catch {
+              /* ignore */
+            }
+            const dsRoute = resolveProviderRoute("deepseek/deepseek-flash");
+            if (!dsRoute) return r;
+            return handleProviderRequest({
+              req,
+              url,
+              bodyBuf,
+              requestedModel: "coding-auto",
+              route: dsRoute,
+              rt,
+              allowFallbackOnly: true,
+            });
+          },
     });
   }
 
@@ -803,13 +1158,24 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
     zenFellBack = true;
   }
 
-  // 协议翻译：Anthropic 客户端 → openai/chat 系模型（请求侧一次性完成，重试间复用同一份）
+  // 协议翻译：Anthropic 客户端 → openai/chat、openai/responses(gpt-*) 或 google(gemini-*) 系模型
   let upstreamFamily: Family = family;
   let upstreamPath = normPath;
   let upstreamBody: ArrayBuffer | Uint8Array | null = bodyBuf;
   let xlate: { model: string; stream: boolean; inputTokens: number } | null = null;
+  let xlateResp: { model: string; stream: boolean; toolNames: Record<string, string> } | null = null;
+  let xlateGem: { model: string; stream: boolean } | null = null;
   /** 翻译后的 chat 请求体（用于免费优先时改写 model 字段） */
   let xlateBodyObj: Record<string, unknown> | null = null;
+
+  // 接入（客户端）识别与会话合成提前到协议翻译前，便于 Gemini 多轮工具 thoughtSignature 按会话缓存命中
+  const clientKind = detectClient(req, url.pathname);
+  const sessionId =
+    req.headers.get("x-opencode-session") ??
+    req.headers.get("x-session-id") ??
+    req.headers.get("x-session-affinity") ??
+    bodyExtractedSession ??
+    synthesizeSession(req);
 
   if (isCountTokens && modelInfo && modelInfo.family !== "anthropic") {
     // Anthropic 客户端 token 计数：非 anthropic 模型本地近似（不触发推理与上游请求）
@@ -827,40 +1193,90 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
   if (isMessages && modelInfo) {
     if (modelInfo.family === "openai") {
       if (modelInfo.api === "responses") {
-        return jsonResponse(
-          400,
-          anthropicError(
-            "invalid_request_error",
-            `模型 ${model} 使用 OpenAI Responses API；/v1/messages 翻译层仅支持 openai/chat 系模型。请改用 OpenAI 客户端，或选择 chat 系模型。`,
-          ),
-        );
+        if (!model?.startsWith("gpt-")) {
+          return jsonResponse(
+            400,
+            anthropicError(
+              "invalid_request_error",
+              `模型 ${model} 使用 OpenAI Responses API；/v1/messages 翻译层仅支持 openai/chat 系模型及 GPT Responses 模型。请改用 OpenAI 客户端，或选择 chat 系模型。`,
+            ),
+          );
+        }
+        if (!bodyBuf || bodyBuf.byteLength === 0) {
+          return jsonResponse(400, anthropicError("invalid_request_error", "request body is required"));
+        }
+        let parsedResp: Record<string, unknown>;
+        try {
+          parsedResp = JSON.parse(new TextDecoder().decode(bodyBuf)) as Record<string, unknown>;
+        } catch {
+          return jsonResponse(400, anthropicError("invalid_request_error", "request body must be JSON"));
+        }
+        let trResp: ReturnType<typeof anthropicToResponses>;
+        try {
+          trResp = anthropicToResponses(parsedResp);
+        } catch (error) {
+          if (error instanceof UnsupportedResponsesContentError) return jsonResponse(400, error.toAnthropicError());
+          throw error;
+        }
+        const respBody: Record<string, unknown> = {
+          ...trResp.body,
+          model: model!,
+          stream: trResp.stream,
+          ...(typeof parsedResp.max_tokens === "number" && parsedResp.max_tokens > 0
+            ? { max_output_tokens: parsedResp.max_tokens }
+            : {}),
+        };
+        upstreamFamily = "openai";
+        upstreamPath = "/responses";
+        upstreamBody = new TextEncoder().encode(JSON.stringify(respBody));
+        xlateResp = { model: model!, stream: trResp.stream, toolNames: trResp.toolNames };
+      } else {
+        if (!bodyBuf || bodyBuf.byteLength === 0) {
+          return jsonResponse(400, anthropicError("invalid_request_error", "request body is required"));
+        }
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(new TextDecoder().decode(bodyBuf)) as Record<string, unknown>;
+        } catch {
+          return jsonResponse(400, anthropicError("invalid_request_error", "request body must be JSON"));
+        }
+        let tr: ReturnType<typeof translateAnthropicRequest>;
+        try {
+          tr = translateAnthropicRequest(parsed, model!);
+        } catch (error) {
+          if (error instanceof UnsupportedChatContentError) return jsonResponse(400, error.toAnthropicError());
+          throw error;
+        }
+        // OpenCode Go supports OpenAI usage in the final streaming chunk.
+        if (tr.stream && model === "deepseek-v4.1-flash") tr.body.stream_options = { include_usage: true };
+        const bytes = new TextEncoder().encode(JSON.stringify(tr.body));
+        upstreamFamily = "openai";
+        upstreamPath = "/chat/completions";
+        upstreamBody = bytes;
+        xlateBodyObj = freeFirstList.length > 0 ? (tr.body as Record<string, unknown>) : null;
+        xlate = { model: model!, stream: tr.stream, inputTokens: tr.approxInputTokens };
       }
+    } else if (modelInfo.family === "google") {
       if (!bodyBuf || bodyBuf.byteLength === 0) {
         return jsonResponse(400, anthropicError("invalid_request_error", "request body is required"));
       }
-      let parsed: Record<string, unknown>;
+      let parsedGem: Record<string, unknown>;
       try {
-        parsed = JSON.parse(new TextDecoder().decode(bodyBuf)) as Record<string, unknown>;
+        parsedGem = JSON.parse(new TextDecoder().decode(bodyBuf)) as Record<string, unknown>;
       } catch {
         return jsonResponse(400, anthropicError("invalid_request_error", "request body must be JSON"));
       }
-      const tr = translateAnthropicRequest(parsed, model!);
-      // OpenCode Go supports OpenAI usage in the final streaming chunk.
-      if (tr.stream && model === "deepseek-v4.1-flash") tr.body.stream_options = { include_usage: true };
-      const bytes = new TextEncoder().encode(JSON.stringify(tr.body));
-      upstreamFamily = "openai";
-      upstreamPath = "/chat/completions";
-      upstreamBody = bytes;
-      xlateBodyObj = freeFirstList.length > 0 ? (tr.body as Record<string, unknown>) : null;
-      xlate = { model: model!, stream: tr.stream, inputTokens: tr.approxInputTokens };
-    } else if (modelInfo.family === "google") {
-      return jsonResponse(
-        400,
-        anthropicError(
-          "invalid_request_error",
-          `模型 ${model} 属于 Google 协议；/v1/messages 翻译层暂不支持。请改用 Google 客户端。`,
-        ),
-      );
+      let trGem: ReturnType<typeof anthropicToGeminiRequest>;
+      try {
+        trGem = anthropicToGeminiRequest(parsedGem, sessionId);
+      } catch (error) {
+        if (error instanceof UnsupportedGeminiContentError) return jsonResponse(400, error.toAnthropicError());
+        throw error;
+      }
+      upstreamFamily = "google";
+      upstreamPath = `/models/${encodeURIComponent(model!)}:${trGem.stream ? "streamGenerateContent" : "generateContent"}`;
+      upstreamBody = new TextEncoder().encode(JSON.stringify(trGem.body));
+      xlateGem = { model: model!, stream: trGem.stream };
     }
   }
 
@@ -877,21 +1293,13 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
     );
   }
 
-  // 接入（客户端）识别：决定流量归属统计，以及「按接入指定账号」的查表键
-  const clientKind = detectClient(req, url.pathname);
-
-  const sessionId =
-    req.headers.get("x-opencode-session") ??
-    req.headers.get("x-session-id") ??
-    req.headers.get("x-session-affinity") ??
-    synthesizeSession(req); // 外部客户端（Claude Code / OpenAI SDK）无会话头：按凭据合成稳定会话
-
   // 免费模型中转：模式决定"什么时候"用免费模型
   //   off      —— 完全不替换（质量完全由客户端请求的模型决定）
   //   first    —— 先用免费模型承接，再回落付费模型（省额度）
   //   fallback —— 平时用付费模型；只有付费模型所有账号都不可用时才用免费模型接着
   // 约束：仅 openai/chat 家族可替换（anthropic/google/responses 协议不匹配）；请求模型本身已免费则不替换。
-  const canRewriteModel = xlate ? xlateBodyObj !== null : parsedReqBody !== null;
+  const isTranslated = Boolean(xlate || xlateResp || xlateGem);
+  const canRewriteModel = isTranslated ? xlateBodyObj !== null : parsedReqBody !== null;
   const freeCandidates: string[] =
     model &&
     freeMode !== "off" &&
@@ -917,7 +1325,7 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
     return upstreamFamily;
   };
 
-  const maxAttempts = Math.max(1, rt.config.policy.maxAttempts);
+  const maxAttempts = opts?.customExecution ? 1 : Math.max(1, rt.config.policy.maxAttempts);
   const tried = new Set<string>();
   const attempted: string[] = [];
   const priorSessionAccount = rt.getSessionAccount(sessionId);
@@ -930,16 +1338,11 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
   /** 当前免费候选已试过的账号（换号重试，避免同一账号上反复失败） */
   let freeTriedAccounts = new Set<string>();
 
-
   // 模型尝试队列：
   //   first    → [免费候选..., 客户端请求的模型]（先免费后付费）
   //   fallback → [客户端请求的模型, 免费候选...]（先付费，付费全不可用才用免费）
   const modelQueue: string[] =
-    goFreeCands.length === 0
-      ? [model!]
-      : freeMode === "fallback"
-        ? [model!, ...goFreeCands]
-        : [...goFreeCands, model!];
+    goFreeCands.length === 0 ? [model!] : freeMode === "fallback" ? [model!, ...goFreeCands] : [...goFreeCands, model!];
   let queueIdx = 0;
   let attemptModel = modelQueue[0]!;
   /** 免费候选模型级失败后：复用同一账号换下一个候选（不重新选号） */
@@ -1038,7 +1441,9 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
     if (!decision) {
       decision = pickAccount({
         // 通用 opencode-go 路径只允许 opencode-go 账号；Z.ai/MiniMax 走 provider 分支。
-        accounts: rt.config.accounts.filter((a) => a.integration === "opencode-go" && (!opts?.allowedAccountIds || opts.allowedAccountIds.has(a.id))),
+        accounts: rt.config.accounts.filter(
+          (a) => a.integration === "opencode-go" && (!opts?.allowedAccountIds || opts.allowedAccountIds.has(a.id)),
+        ),
         states: rt.states,
         usages: rt.usages,
         sessionAccount: upstreamAttempts === 0 ? priorSessionAccount : null,
@@ -1053,6 +1458,8 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
         exclude: isFreeAttempt ? new Set([...tried, ...freeTriedAccounts]) : tried,
         now: Date.now(),
         switchAt: rt.config.policy.switchAt,
+        softWatermark: optCfg.softWatermarkEnabled ? optCfg.softWatermark : null,
+        expiringHarvester: optCfg.expiringHarvester,
       });
     }
     if (!decision) {
@@ -1083,7 +1490,7 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
       lastErrorText = `HTTP ${knownDeny.status} (${model} denied)`;
       if (!lastErrorResponse) {
         lastErrorResponse = new Response(
-          xlate ? JSON.stringify(translateOpenAiError(knownDeny.status, knownDeny.body)) : knownDeny.body,
+          isTranslated ? JSON.stringify(translateOpenAiError(knownDeny.status, knownDeny.body)) : knownDeny.body,
           {
             status: knownDeny.status,
             headers: withJsonContentType(new Headers()),
@@ -1125,14 +1532,22 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
     }
 
     // 版本前缀规范化：/v1/messages、/v1/chat/completions 等标准路径与 SDK 相对路径行为一致
-    const upstreamUrl =
-      rt.config.upstream.base + FAMILY_PREFIX[upstreamFamily] + upstreamPath + (xlate ? "" : url.search);
+    const upstreamSearch = xlateGem
+      ? xlateGem.stream
+        ? "?alt=sse"
+        : ""
+      : isTranslated
+        ? ""
+        : upstreamFamily === "google"
+          ? googleUpstreamSearch(url)
+          : url.search;
+    const upstreamUrl = rt.config.upstream.base + FAMILY_PREFIX[upstreamFamily] + upstreamPath + upstreamSearch;
     const headers = new Headers();
     for (const [k, v] of req.headers.entries()) {
       const lk = k.toLowerCase();
       if (REQ_STRIP.has(lk)) continue;
       if (lk === "x-openselect-context-window") continue;
-      if (xlate && lk.startsWith("anthropic-")) continue; // 翻译模式：Anthropic 专属头不上行
+      if (isTranslated && lk.startsWith("anthropic-")) continue; // 翻译模式：Anthropic 专属头不上行
       headers.set(k, v);
     }
     // 上游网关必需 x-opencode-session（缺失会 400 MissingSessionID）：客户端未显式提供时补齐合成会话
@@ -1141,23 +1556,29 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
     // 客户端 UA 对上游没有语义价值，统一覆盖为稳定的非浏览器 UA，避免把 WAF 403 误判成 Key 失效。
     headers.set("user-agent", "opencode/1.0.0");
     if (xlate) headers.set("accept", xlate.stream ? "text/event-stream" : "application/json");
+    else if (xlateResp) headers.set("accept", xlateResp.stream ? "text/event-stream" : "application/json");
+    else if (xlateGem) headers.set("accept", xlateGem.stream ? "text/event-stream" : "application/json");
     const authHeader = FAMILY_AUTH_HEADER[upstreamFamily];
     if (authHeader === "authorization") headers.set(authHeader, `Bearer ${account.key}`);
     else headers.set(authHeader, account.key);
 
     let res: Response;
     try {
-      res = await tracedFetch(upstreamUrl, {
-        method: req.method,
-        headers,
-        body: attemptBody ?? undefined,
-        redirect: "manual",
-        // Bun fetch 默认 socket 空闲超时 5 分钟（BUN_CONFIG_HTTP_IDLE_TIMEOUT）；
-        // 长思考流可能长时间无字节，放宽到 10 分钟。非整请求期限。
-        // 免费候选用更短超时：避免「免费模型连上不吐字节」吃掉客户端全部时间预算，
-        // 导致付费回落永远送不到（代理自身无字节静默上限约 255s）。
-        timeout: isFreeAttempt ? 30_000 : 600_000,
-      }, { provider: account.integration, model: attemptModel, accountId: account.id });
+      res = await tracedFetch(
+        upstreamUrl,
+        {
+          method: req.method,
+          headers,
+          body: attemptBody ?? undefined,
+          redirect: "manual",
+          // Bun fetch 默认 socket 空闲超时 5 分钟（BUN_CONFIG_HTTP_IDLE_TIMEOUT）；
+          // 长思考流可能长时间无字节，放宽到 10 分钟。非整请求期限。
+          // 免费候选用更短超时：避免「免费模型连上不吐字节」吃掉客户端全部时间预算，
+          // 导致付费回落永远送不到（代理自身无字节静默上限约 255s）。
+          timeout: isFreeAttempt ? 30_000 : 600_000,
+        },
+        { provider: account.integration, model: attemptModel, accountId: account.id },
+      );
     } catch (e) {
       if (isFreeAttempt) {
         // 免费模型网络错误：视为模型级失败（不冷却账号，避免污染付费流量）
@@ -1169,7 +1590,7 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
       }
       rt.setCooldown(
         account.id,
-        Date.now() + rt.config.policy.cooldownFallbackSec * 1000,
+        Date.now() + Math.min(NETWORK_ERROR_MAX_COOLDOWN_SEC, rt.config.policy.cooldownFallbackSec) * 1000,
         `network: ${truncate(String(e), 200)}`,
       );
       pendingFailover = { from: account.id, reason: "network-error", detail: truncate(String(e), 200) };
@@ -1206,16 +1627,13 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
         }
         pendingFailover = { from: account.id, reason: "404", detail: `model-unavailable: ${attemptModel}` };
         lastErrorText = `HTTP 404 (${attemptModel})`;
-        lastErrorResponse = new Response(
-          xlate ? JSON.stringify(translateOpenAiError(404, text404)) : text404,
-          {
-            status: 404,
-            statusText: res.statusText,
-            headers: xlate
-              ? withJsonContentType(sanitizeResponseHeaders(res.headers))
-              : sanitizeResponseHeaders(res.headers),
-          },
-        );
+        lastErrorResponse = new Response(isTranslated ? JSON.stringify(translateOpenAiError(404, text404)) : text404, {
+          status: 404,
+          statusText: res.statusText,
+          headers: isTranslated
+            ? withJsonContentType(sanitizeResponseHeaders(res.headers))
+            : sanitizeResponseHeaders(res.headers),
+        });
         continue; // 换下一个账号（正常消耗一次尝试预算，保持"最多 N 次上游调用"契约）
       }
       // 其余 404：原样透传。body 已被本分支读过，不能再读一次（否则客户端收到空 body）
@@ -1234,7 +1652,7 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
         path: url.pathname,
         client: clientKind,
       });
-      if (xlate) return jsonResponse(404, translateOpenAiError(404, text404));
+      if (isTranslated) return jsonResponse(404, translateOpenAiError(404, text404));
       return new Response(text404, {
         status: 404,
         statusText: res.statusText,
@@ -1312,22 +1730,42 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
       }
 
       lastErrorText = `HTTP ${res.status}${limitName ? ` ${limitName}` : ""}`;
-      lastErrorResponse = new Response(
-        xlate ? JSON.stringify(translateOpenAiError(res.status, text)) : text,
-        {
-          status: res.status,
-          statusText: res.statusText,
-          headers: xlate
-            ? withJsonContentType(sanitizeResponseHeaders(res.headers))
-            : sanitizeResponseHeaders(res.headers),
-        },
-      );
+      lastErrorResponse = new Response(isTranslated ? JSON.stringify(translateOpenAiError(res.status, text)) : text, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: isTranslated
+          ? withJsonContentType(sanitizeResponseHeaders(res.headers))
+          : sanitizeResponseHeaders(res.headers),
+      });
       continue;
     }
 
     if (res.status >= 400) {
-      // non-retryable client error: pass through unchanged
       const text = await res.text().catch(() => "");
+      // OpenCode Go Google 模型若该账号工作区未勾选 Privacy settings ("Allow paid endpoints that train on request data")，
+      // 上游会返回 400：这是账号工作区设置而非请求体错误，记 15m (账号×模型) 负缓存并继续扫池换下一个账号！
+      if (
+        upstreamFamily === "google" &&
+        res.status === 400 &&
+        /allow paid endpoints|train on.*data|privacy settings/i.test(text)
+      ) {
+        if (attemptModel) rt.denyModel(account.id, attemptModel, 400, text, 15 * 60 * 1000, denyScope());
+        pendingFailover = {
+          from: account.id,
+          reason: "400:workspace-privacy",
+          detail: attemptModel ? `model-denied: ${attemptModel}` : "workspace privacy restriction",
+        };
+        lastErrorText = `HTTP 400 (${attemptModel} workspace privacy)`;
+        lastErrorResponse = new Response(isTranslated ? JSON.stringify(translateOpenAiError(400, text)) : text, {
+          status: 400,
+          statusText: res.statusText,
+          headers: isTranslated
+            ? withJsonContentType(sanitizeResponseHeaders(res.headers))
+            : sanitizeResponseHeaders(res.headers),
+        });
+        continue;
+      }
+      // non-retryable client error: pass through unchanged
       const overflow = contextOverflowMessage(text);
       logRequest({
         ts: started,
@@ -1346,12 +1784,14 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
       if (overflow) {
         return jsonResponse(
           400,
-          xlate
+          isTranslated
             ? anthropicError("invalid_request_error", overflow)
-            : { error: { type: "invalid_request_error", message: overflow, param: null, code: "invalid_request_error" } },
+            : {
+                error: { type: "invalid_request_error", message: overflow, param: null, code: "invalid_request_error" },
+              },
         );
       }
-      if (xlate) return jsonResponse(res.status, translateOpenAiError(res.status, text));
+      if (isTranslated) return jsonResponse(res.status, translateOpenAiError(res.status, text));
       return new Response(text, {
         status: res.status,
         statusText: res.statusText,
@@ -1361,6 +1801,150 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
 
     // 由免费模型承接时，响应中的 model 字段按实际服务模型呈现（透明，不隐瞒）
     if (xlate) xlate.model = attemptModel;
+    if (xlateResp) xlateResp.model = opts?.originalRequestedModel ?? attemptModel;
+    if (xlateGem) xlateGem.model = opts?.originalRequestedModel ?? attemptModel;
+
+    // Gemini v1beta 翻译模式非流：解析上游 JSON 并转回 Anthropic Message（同步缓存 thoughtSignature）
+    if (xlateGem && !xlateGem.stream) {
+      const text = await res.text().catch(() => "");
+      let parsedGemResp: Record<string, unknown> | null = null;
+      try {
+        parsedGemResp = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsedGemResp = null;
+      }
+      if (!parsedGemResp) {
+        logRequest({
+          ts: started,
+          sessionId,
+          model: opts?.originalRequestedModel ?? requestedModel,
+          family,
+          accountId: account.id,
+          provider: account.integration,
+          status: 502,
+          attempts: attempted.length,
+          latencyMs: Date.now() - started,
+          error: truncate(text, 300) || "upstream returned invalid Gemini JSON",
+          path: url.pathname,
+          client: clientKind,
+        });
+        return jsonResponse(502, anthropicError("api_error", "upstream returned invalid Gemini JSON"));
+      }
+      const { message, usage } = geminiResponseToAnthropicMessage(parsedGemResp, xlateGem.model, sessionId);
+      rt.touch(account.id);
+      if (!opts?.customExecution) rt.bindSession(sessionId, account.id);
+      rt.preferredAccountId = account.id;
+      const completedLogId = logRequest({
+        ts: started,
+        sessionId,
+        model: opts?.originalRequestedModel ?? requestedModel,
+        servedModel: opts?.originalRequestedModel ? attemptModel : null,
+        family,
+        accountId: account.id,
+        provider: account.integration,
+        status: res.status,
+        attempts: attempted.length,
+        latencyMs: Date.now() - started,
+        error: null,
+        path: url.pathname,
+        client: clientKind,
+        ...(usage
+          ? {
+              inputTokens: usage.input,
+              outputTokens: usage.output,
+              cacheReadTokens: usage.cacheRead,
+              cacheReadKnown: usage.cacheReadKnown,
+              cacheWriteTokens: usage.cacheWrite,
+              totalTokens: usage.total,
+              tokenEstimated: false,
+            }
+          : {}),
+      });
+      if (completedLogId != null) updateRequestDuration(completedLogId, Date.now() - started);
+      return jsonResponse(res.status, message);
+    }
+
+    // Responses 翻译模式非流：支持上游返回 JSON response 或 SSE 聚合
+    if (xlateResp && !xlateResp.stream) {
+      const text = await res.text().catch(() => "");
+      let doneObj: Record<string, unknown> | null = null;
+      const trimmed = text.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          doneObj = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          doneObj = null;
+        }
+      } else {
+        for (const line of text.split(/\r?\n/)) {
+          if (!line.startsWith("data:")) continue;
+          const raw = line.slice(5).trim();
+          if (!raw || raw === "[DONE]") continue;
+          try {
+            const ev = JSON.parse(raw) as Record<string, unknown>;
+            if (
+              (ev.type === "response.completed" || ev.type === "response.incomplete") &&
+              ev.response &&
+              typeof ev.response === "object"
+            ) {
+              doneObj = ev.response as Record<string, unknown>;
+            }
+          } catch {
+            /* ignore partial line */
+          }
+        }
+      }
+      if (!doneObj) {
+        logRequest({
+          ts: started,
+          sessionId,
+          model: opts?.originalRequestedModel ?? requestedModel,
+          family,
+          accountId: account.id,
+          provider: account.integration,
+          status: 502,
+          attempts: attempted.length,
+          latencyMs: Date.now() - started,
+          error: truncate(text, 300) || "upstream returned invalid Responses payload",
+          path: url.pathname,
+          client: clientKind,
+        });
+        return jsonResponse(502, anthropicError("api_error", "upstream returned invalid Responses payload"));
+      }
+      const body = responseToAnthropicMessage(doneObj, xlateResp.model, xlateResp.toolNames);
+      const usage = parseTokenUsage(doneObj);
+      rt.touch(account.id);
+      if (!opts?.customExecution) rt.bindSession(sessionId, account.id);
+      rt.preferredAccountId = account.id;
+      const completedLogId = logRequest({
+        ts: started,
+        sessionId,
+        model: opts?.originalRequestedModel ?? requestedModel,
+        servedModel: opts?.originalRequestedModel ? attemptModel : null,
+        family,
+        accountId: account.id,
+        provider: account.integration,
+        status: res.status,
+        attempts: attempted.length,
+        latencyMs: Date.now() - started,
+        error: null,
+        path: url.pathname,
+        client: clientKind,
+        ...(usage
+          ? {
+              inputTokens: usage.input,
+              outputTokens: usage.output,
+              cacheReadTokens: usage.cacheRead,
+              cacheReadKnown: usage.cacheReadKnown,
+              cacheWriteTokens: usage.cacheWrite,
+              totalTokens: usage.total,
+              tokenEstimated: usage.estimated ?? false,
+            }
+          : {}),
+      });
+      if (completedLogId != null) updateRequestDuration(completedLogId, Date.now() - started);
+      return jsonResponse(res.status, body);
+    }
 
     // 翻译模式非流：整体读取上游 JSON 并翻译为 Anthropic message
     if (xlate && !xlate.stream) {
@@ -1391,7 +1975,7 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
       const body = translateChatCompletion(parsed, xlate.model);
       const usage = parseTokenUsage(parsed);
       rt.touch(account.id);
-      rt.bindSession(sessionId, account.id);
+      if (!opts?.customExecution) rt.bindSession(sessionId, account.id);
       rt.preferredAccountId = account.id;
       const completedLogId = logRequest({
         ts: started,
@@ -1442,7 +2026,7 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
         }
         rt.setCooldown(
           account.id,
-          Date.now() + rt.config.policy.cooldownFallbackSec * 1000,
+          Date.now() + Math.min(NETWORK_ERROR_MAX_COOLDOWN_SEC, rt.config.policy.cooldownFallbackSec) * 1000,
           `stream: ${truncate(String(e), 200)}`,
         );
         pendingFailover = {
@@ -1473,27 +2057,47 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
         },
       });
       let upstreamUsageObserved = false;
-      const upstreamStream = xlate ? tapUsageStream(stream, (u) => {
-        if (u.inputKnown && u.outputKnown) {
-          upstreamUsageObserved = true;
-          if (logId != null) updateRequestTokens(logId, u);
-        }
-      }) : stream;
+      const upstreamStream = xlate
+        ? tapUsageStream(stream, (u) => {
+            if (u.inputKnown && u.outputKnown) {
+              upstreamUsageObserved = true;
+              if (logId != null) updateRequestTokens(logId, u);
+            }
+          })
+        : stream;
       const finalStream = xlate
         ? chatSseToAnthropicStream(upstreamStream, { model: xlate.model, inputTokens: xlate.inputTokens })
-        : stream;
+        : xlateResp
+          ? responsesSseToAnthropicStream(stream, xlateResp.model, xlateResp.toolNames)
+          : xlateGem
+            ? geminiSseToAnthropicStream(stream, xlateGem.model, sessionId, (u) => {
+                upstreamUsageObserved = true;
+                if (logId != null) updateRequestTokens(logId, normalizeGoogleTokenUsage(u));
+              })
+            : stream;
       // 翻译路径优先保存上游 usage；仅上游未完整上报时记录翻译器的本地估算。
       const tappedStream = tapUsageStream(
         finalStream,
         (u) => {
-          if (logId != null && (!xlate || !upstreamUsageObserved)) updateRequestTokens(logId, u);
+          if (logId != null && !upstreamUsageObserved) updateRequestTokens(logId, u);
         },
         Boolean(xlate),
-        () => { if (logId != null) updateRequestDuration(logId, Date.now() - started); },
-        (first, last) => { if (logId != null) updateRequestContentTiming(logId, started, first, last, attempted.length > 1 ? attemptStarted - started : 0); },
+        () => {
+          if (logId != null) updateRequestDuration(logId, Date.now() - started);
+        },
+        (first, last) => {
+          if (logId != null)
+            updateRequestContentTiming(
+              logId,
+              started,
+              first,
+              last,
+              attempted.length > 1 ? attemptStarted - started : 0,
+            );
+        },
       );
       const respHeaders = sanitizeResponseHeaders(res.headers);
-      if (xlate) respHeaders.set("content-type", "text/event-stream; charset=utf-8");
+      if (isTranslated) respHeaders.set("content-type", "text/event-stream; charset=utf-8");
       payload = new Response(tappedStream, {
         status: res.status,
         statusText: res.statusText,
@@ -1508,7 +2112,7 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
     }
 
     rt.touch(account.id);
-    rt.bindSession(sessionId, account.id);
+    if (!opts?.customExecution) rt.bindSession(sessionId, account.id);
     rt.preferredAccountId = account.id;
     logId = logRequest({
       ts: started,
@@ -1551,7 +2155,12 @@ async function handleProxyRequestInner(rt: Runtime, req: Request, opts?: { disab
 
   // 兜底模式：付费 + go 免费全部不可用 → 最后用 zen 免费链接着（不让会话中断）
   // zen 刚全挂并已落付费时不再重试
-  if (freeMode === "fallback" && !zenFellBack && zenCands.length > 0 && (normPath === "/chat/completions" || isMessages)) {
+  if (
+    freeMode === "fallback" &&
+    !zenFellBack &&
+    zenCands.length > 0 &&
+    (normPath === "/chat/completions" || isMessages)
+  ) {
     const r = await tryZenChain(req, null, bodyBuf, rt, { origModel: model, fallThrough: true });
     if (r) return r;
   }

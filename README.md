@@ -11,8 +11,11 @@ Built with Bun and TypeScript. The proxy has no npm runtime dependencies; the da
 - **Usage monitoring and account selection:** poll OpenCode Go usage and switch accounts when configured thresholds are reached. Keep sessions associated with an account when possible.
 - **Request-level failover:** retry eligible rate-limit, authentication, server, and network failures before the first response bytes reach the client. Actual behavior depends on the error and available accounts.
 - **Local API gateway:** use OpenAI-compatible and Anthropic-compatible endpoints through one local proxy. Some Anthropic requests can be translated to OpenAI chat requests.
-- **Multiple providers:** support OpenCode Go and direct integrations including Z.ai, MiniMax, DeepSeek, Command Code, and Ollama Cloud. Capabilities depend on the provider and account.
-- **Dashboard and statistics:** inspect accounts, model availability, requests, token usage, estimated cost, and routing information.
+- **Multiple providers:** support OpenCode Go and direct integrations including ChatGPT Subscription (OAuth + PKCE), Google AI Studio (`google-api` with monthly credit guardrails), OpenDesign Cloud, Z.ai, MiniMax, DeepSeek, Command Code, and Ollama Cloud. Capabilities depend on the provider and account.
+- **Composite & custom routes (`/my-models`):** built-in `gpt-auto`, `gemini-auto`, and `coding-auto` routes plus a visual Custom Models canvas supporting same-model and cross-model failover chains, capability preflight checks, native client session extraction (`metadata.user_id` / `prompt_cache_key`), and intra-pool cache affinity.
+- **God's-Eye Token & Money Command Center (`/tokens`):** unify per-account active-lifespan subscription proration, Google promo credits, and PAYG spend into a 7-column Concentration × Provider Rate × Paid `$/1M` Matrix, 5-Layer Prompt Cache Dissection, `1·3·5·10·20·>20` Turn Context Ladder, Single-Request X-Ray, Zombie MCP & Tool Leaderboard, Thinking/First-Token Stall Audit, and 429 Retry → Cache-Bust Attribution.
+- **Active Token Optimizer:** live toggleable guards for OpenCode Go `2×` Peak Auto-Dodge, `<24h` Expiring Quota Harvester, `88%` Soft-Watermark Cache Pinning, `>16K` Cache-Safe Tail-Only Tool Compaction (preserving turns `1..N-1` byte-for-byte for 100% Prompt Cache hit), and Adaptive Effort step-down.
+- **Dashboard and statistics:** inspect accounts, model availability, end-to-end request traces, attempt chains, token usage, and routing previews.
 - **OpenCode integration:** connect or restore OpenCode configuration with reversible `wire` and `unwire` commands.
 - **Backups:** create local backups, verify signatures, and optionally use encrypted remote backups.
 
@@ -127,10 +130,11 @@ To use only the OpenCode Go DeepSeek model, select only **OpenCode Go · DeepSee
 
 | Page | Purpose |
 | --- | --- |
-| `/` | Account pool, connections, model availability, and recent activity |
-| `/connect` | Add accounts and manage client integrations |
+| `/` | Account pool, live request overview, connections, model availability, and recent activity |
+| `/my-models` | Custom composite routes canvas, built-in `gpt-auto` / `gemini-auto` / `coding-auto` chains, and capability preview |
+| `/connect` | Add API keys, sign in to ChatGPT OAuth, set Google credit guardrails, and manage client integrations |
 | `/settings` | Runtime settings, free models, and backups |
-| `/stats` and `/tokens` | Usage, token, and estimated-cost statistics |
+| `/tokens` and `/stats` | God's-Eye Token & Money Command Center, 5-layer cache anatomy, context X-Ray, and active optimizer |
 | `/routes` | Provider and routing comparisons |
 | `/requests` and `/switches` | Request and account-switch history |
 

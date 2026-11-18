@@ -471,6 +471,43 @@ describe("provider routing", () => {
     expect(body.reasoning_effort).toBe("max");
   });
 
+  test("DeepSeek：历史工具调用缺 thinking（他家供应商产生）时关闭 thinking，避免 content[].thinking 400", async () => {
+    const ds = mkAccount("ds-mixed", "ds-key", "deepseek-api");
+    ds.fallbackOnly = true;
+    const { base } = await setup([ds]);
+    const send = async (assistant: unknown[]) => {
+      seen.length = 0;
+      const r = await fetch(`${base}/v1/messages`, {
+        method: "POST",
+        headers: H("sess-ds-mixed"),
+        body: JSON.stringify({
+          model: "deepseek/deepseek-flash",
+          max_tokens: 16,
+          thinking: { type: "adaptive" },
+          output_config: { effort: "high" },
+          messages: [
+            { role: "user", content: "time?" },
+            { role: "assistant", content: [...assistant, { type: "tool_use", id: "t1", name: "now", input: {} }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "12:00" }] },
+          ],
+        }),
+      });
+      expect(r.status).toBe(200);
+      await r.text();
+      return JSON.parse(seen.at(-1)!.body) as Record<string, any>;
+    };
+    // 别家（如 GLM）只回 tool_use、没有 thinking：DeepSeek thinking 模式会 400，须关闭。
+    const mixed = await send([]);
+    expect(mixed.thinking).toEqual({ type: "disabled" });
+    expect(mixed.reasoning_effort).toBeUndefined();
+    // 空 thinking 也不算回传。
+    expect((await send([{ type: "thinking", thinking: "", signature: "" }])).thinking).toEqual({ type: "disabled" });
+    // 历史完整带 thinking：保持 thinking 模式。
+    const ok = await send([{ type: "thinking", thinking: "need tool", signature: "" }]);
+    expect(ok.thinking).toEqual({ type: "enabled" });
+    expect(ok.reasoning_effort).toBe("high");
+  });
+
   test("coding-auto：Z.ai/MiniMax/opencode 都不可用时才落 DeepSeek 官方", async () => {
     seen.length = 0;
     const ds = mkAccount("ds-fallback", "ds-key", "deepseek-api");

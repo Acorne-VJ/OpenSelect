@@ -41,3 +41,11 @@ describe("分时窗口", () => {
     expect(windowKind(oc, new Date("2026-10-31T02:00:00Z"))).toBe("off-peak");
   });
 });
+
+test("ChatGPT 套餐声明月费，但不虚构美元额度和价值倍数", async () => {
+  const data = await loadTimePricing();
+  expect(data.plans.filter((p) => p.provider === "chatgpt").map((p) => ({ id: p.id, monthly: p.monthlyUsd, included: p.includedUsd, ratio: p.baseRatio }))).toEqual([
+    { id: "chatgpt-plus", monthly: 20, included: null, ratio: null },
+    { id: "chatgpt-pro", monthly: 200, included: null, ratio: null },
+  ]);
+});

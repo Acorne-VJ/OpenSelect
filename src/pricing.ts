@@ -246,6 +246,54 @@ const PLAN_ROWS: PlanRow[] = [
     ratio: null,
     note: "模型访问控制 / 预算 / 专属支持",
   },
+  {
+    provider: "OpenDesign Cloud",
+    plan: "Go",
+    price: "$10/月（年付 $84/年）",
+    included: "$120/月 DeepSeek V4.1 Flash（Design Plan）",
+    ratio: 10 / 120,
+    note: "无独立模型 credits；另有 $55/周、$18/5 小时上限",
+  },
+  {
+    provider: "OpenDesign Cloud",
+    plan: "Go Plus",
+    price: "$20/月（年付 $168/年）",
+    included: "$20 模型 credits + $160 DeepSeek V4.1 Flash",
+    ratio: 20 / 180,
+    note: "另有 $74/周上限；无 5 小时窗口",
+  },
+  {
+    provider: "OpenDesign Cloud",
+    plan: "Go Pro",
+    price: "$100/月（年付 $720/年）",
+    included: "$120 模型 credits + $360 DeepSeek V4.1 Flash",
+    ratio: 100 / 480,
+    note: "仅月度上限",
+  },
+  {
+    provider: "OpenDesign Cloud",
+    plan: "Go Max",
+    price: "$200/月（年付 $1,176/年）",
+    included: "$300 模型 credits + $600 DeepSeek V4.1 Flash",
+    ratio: 200 / 900,
+    note: "仅月度上限",
+  },
+  {
+    provider: "ChatGPT 订阅",
+    plan: "Plus",
+    price: "$20/月",
+    included: "未公布美元额度",
+    ratio: null,
+    note: "Codex 按 5 小时 / 每周百分比限额；经 opensel login chatgpt 接入，模型 chatgpt/<模型>",
+  },
+  {
+    provider: "ChatGPT 订阅",
+    plan: "Pro",
+    price: "$200/月",
+    included: "未公布美元额度",
+    ratio: null,
+    note: "Codex 限额高于 Plus；同样按 5 小时 / 每周百分比限额",
+  },
 ];
 
 const API_ROWS: ApiRow[] = [
@@ -442,6 +490,38 @@ const MULTIPLIER_ROWS: MultiplierRow[] = [
     multiplier: fmtMultiple(1000, 500),
     scope: "通用额度，可跑 DeepSeek；团队共享",
   },
+  {
+    provider: "OpenDesign Cloud",
+    plan: "Go",
+    price: "$10/月",
+    quota: "$120/月 DeepSeek V4.1 Flash",
+    multiplier: fmtMultiple(120, 10),
+    scope: "Design Plan 额度（官方定价页）",
+  },
+  {
+    provider: "OpenDesign Cloud",
+    plan: "Go Plus",
+    price: "$20/月",
+    quota: "$180/月（$20 credits + $160 Flash）",
+    multiplier: fmtMultiple(180, 20),
+    scope: "Design Plan 额度 + 通用 credits",
+  },
+  {
+    provider: "OpenDesign Cloud",
+    plan: "Go Pro",
+    price: "$100/月",
+    quota: "$480/月（$120 credits + $360 Flash）",
+    multiplier: fmtMultiple(480, 100),
+    scope: "Design Plan 额度 + 通用 credits",
+  },
+  {
+    provider: "OpenDesign Cloud",
+    plan: "Go Max",
+    price: "$200/月",
+    quota: "$900/月（$300 credits + $600 Flash）",
+    multiplier: fmtMultiple(900, 200),
+    scope: "Design Plan 额度 + 通用 credits",
+  },
 ];
 
 function multiplierTable(): string {
@@ -487,6 +567,8 @@ const SOURCES: Array<[string, string]> = [
   ["MiniMax M Plan", "https://www.minimax.io/m-plan"],
   ["MiniMax API 定价", "https://platform.minimax.io/docs/pricing/overview"],
   ["Ollama Cloud 定价", "https://ollama.com/pricing"],
+  ["OpenDesign Cloud 定价", "https://open-design.ai/pricing/"],
+  ["ChatGPT 定价", "https://chatgpt.com/pricing"],
 ];
 
 export function pricingTablesHtml(): string {
@@ -501,7 +583,7 @@ ${planTable()}
 <div class="more">套餐比例 = 月费 ÷ 内含额度按上述基准折算的美元价值。年付比例见括号。未公布美元额度的套餐标为「—」，不编造。Ollama Cloud 需要 API Key，按量或订阅 credits 计费；本地 Ollama 已移除。</div>
 <h3>DeepSeek 订阅额度倍数</h3>
 ${multiplierTable()}
-<div class="more">倍数 = 可用于 DeepSeek 的额度 ÷ 月费。OpenCode Go 是官方标注的 DeepSeek V4.1 Flash 专用额度；Command Code、Ollama Cloud 是通用模型额度，可跑 DeepSeek，但不是 DeepSeek 专用。Z.ai / MiniMax 不含 DeepSeek，未列入本表；DeepSeek 官方 API 是按量计费，没有订阅返还。</div>
+<div class="more">倍数 = 可用于 DeepSeek 的额度 ÷ 月费。OpenCode Go 是官方标注的 DeepSeek V4.1 Flash 专用额度；Command Code、Ollama Cloud 是通用模型额度，可跑 DeepSeek，但不是 DeepSeek 专用；OpenDesign Cloud 按官方定价页的 DeepSeek V4.1 Flash Design Plan 用量加通用 credits 计算。Z.ai / MiniMax 不含 DeepSeek，未列入本表；DeepSeek 官方 API 是按量计费，没有订阅返还。</div>
 <h3>API（按量计费）</h3>
 ${apiTable()}
 <div class="more">API 比例 = 1:1 混合单价 ÷ $0.375/M。缓存命中、阶梯价、处理费、税费未计入；实际账单以官方为准。</div>

@@ -1,11 +1,12 @@
-import { chmodSync } from "node:fs";
 import { Database } from "bun:sqlite";
+import { chmodSync } from "node:fs";
 import { DB_PATH, OPENSELECT_DIR } from "./config";
-import { ensureDir } from "./util";
-import { USAGE_SCALE_FIXED_AT } from "./usage";
-import type { AccountState, AccountUsage, RequestLogEntry, SwitchLogEntry } from "./types";
+import { getActivePayloadAnatomy } from "./context_anatomy_carrier";
 import type { TokenUsage } from "./tokens";
 import { traceContext } from "./trace_context";
+import type { AccountState, AccountUsage, RequestLogEntry, SwitchLogEntry } from "./types";
+import { USAGE_SCALE_FIXED_AT } from "./usage";
+import { ensureDir } from "./util";
 
 let db: Database | null = null;
 
@@ -102,7 +103,8 @@ export function migrateSchema(d: Database): void {
   `);
   // 增量迁移：alerts 增加 active（告警是否仍处于越线中）与 status（越线时的窗口状态）
   const alertCols = d.query("PRAGMA table_info(alerts)").all() as Array<{ name: string }>;
-  if (!alertCols.some((c) => c.name === "active")) d.exec("ALTER TABLE alerts ADD COLUMN active INTEGER NOT NULL DEFAULT 1");
+  if (!alertCols.some((c) => c.name === "active"))
+    d.exec("ALTER TABLE alerts ADD COLUMN active INTEGER NOT NULL DEFAULT 1");
   if (!alertCols.some((c) => c.name === "status")) d.exec("ALTER TABLE alerts ADD COLUMN status TEXT");
   // 增量迁移：requests 增加 served_model（免费优先替换时记录实际服务的模型）
   const cols = d.query("PRAGMA table_info(requests)").all() as Array<{ name: string }>;
@@ -130,12 +132,93 @@ export function migrateSchema(d: Database): void {
   }
   d.exec("CREATE INDEX IF NOT EXISTS idx_requests_client ON requests(client, ts)");
   d.exec("CREATE INDEX IF NOT EXISTS idx_requests_provider ON requests(provider, ts)");
+  d.exec("CREATE INDEX IF NOT EXISTS idx_requests_account ON requests(account_id, ts)");
   d.exec(`CREATE INDEX IF NOT EXISTS idx_requests_trace ON requests(trace_id);
     CREATE TABLE IF NOT EXISTS request_traces (id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, path TEXT, state TEXT,
       status INTEGER, duration_ms INTEGER, attempts INTEGER, final_provider TEXT, final_model TEXT, first_content_ms INTEGER, generation_ms INTEGER, retry_ms INTEGER);
     CREATE INDEX IF NOT EXISTS idx_traces_time ON request_traces(started_at);
     CREATE TABLE IF NOT EXISTS request_attempts (trace_id TEXT NOT NULL, ordinal INTEGER NOT NULL, started_at INTEGER, provider TEXT,
       model TEXT, account_id TEXT, header_status INTEGER, header_ms INTEGER, PRIMARY KEY(trace_id,ordinal));`);
+  for (const [table, columns] of [
+    [
+      "request_traces",
+      [
+        ["route_id", "TEXT"],
+        ["route_version", "INTEGER"],
+      ],
+    ],
+    [
+      "request_attempts",
+      [
+        ["route_id", "TEXT"],
+        ["route_version", "INTEGER"],
+        ["candidate_id", "TEXT"],
+        ["failure_scope", "TEXT"],
+        ["failure_reason", "TEXT"],
+      ],
+    ],
+  ] as const) {
+    const existing = d.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    for (const [name, type] of columns)
+      if (!existing.some((c) => c.name === name)) d.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+  }
+  d.exec("CREATE INDEX IF NOT EXISTS idx_attempts_account ON request_attempts(account_id, started_at)");
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS request_context_anatomy (
+      request_id INTEGER PRIMARY KEY,
+      ts INTEGER NOT NULL,
+      protocol TEXT,
+      user_turns INTEGER NOT NULL DEFAULT 0,
+      step_turns INTEGER NOT NULL DEFAULT 0,
+      effective_turns INTEGER NOT NULL DEFAULT 0,
+      turn_mode TEXT,
+      message_count INTEGER NOT NULL DEFAULT 0,
+      tool_def_count INTEGER NOT NULL DEFAULT 0,
+      used_tool_count INTEGER NOT NULL DEFAULT 0,
+      tool_call_count INTEGER NOT NULL DEFAULT 0,
+      tool_result_count INTEGER NOT NULL DEFAULT 0,
+      bloated_tool_count INTEGER NOT NULL DEFAULT 0,
+      duplicate_block_count INTEGER NOT NULL DEFAULT 0,
+      noise_block_count INTEGER NOT NULL DEFAULT 0,
+      max_single_tool_tokens INTEGER NOT NULL DEFAULT 0,
+      raw_est_total_tokens INTEGER NOT NULL DEFAULT 0,
+      system_tokens INTEGER NOT NULL DEFAULT 0,
+      tools_tokens INTEGER NOT NULL DEFAULT 0,
+      unused_tools_tokens INTEGER NOT NULL DEFAULT 0,
+      user_tokens INTEGER NOT NULL DEFAULT 0,
+      assistant_tokens INTEGER NOT NULL DEFAULT 0,
+      thinking_tokens INTEGER NOT NULL DEFAULT 0,
+      tool_calls_tokens INTEGER NOT NULL DEFAULT 0,
+      tool_results_tokens INTEGER NOT NULL DEFAULT 0,
+      last1_tokens INTEGER NOT NULL DEFAULT 0,
+      last3_tokens INTEGER NOT NULL DEFAULT 0,
+      last5_tokens INTEGER NOT NULL DEFAULT 0,
+      last10_tokens INTEGER NOT NULL DEFAULT 0,
+      last20_tokens INTEGER NOT NULL DEFAULT 0,
+      older20_tokens INTEGER NOT NULL DEFAULT 0,
+      duplicate_tokens INTEGER NOT NULL DEFAULT 0,
+      bloated_tool_tokens INTEGER NOT NULL DEFAULT 0,
+      noise_tokens INTEGER NOT NULL DEFAULT 0,
+      conversation_fp TEXT,
+      cache_control_count INTEGER NOT NULL DEFAULT 0,
+      tools_json TEXT,
+      tail_saved_tokens INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_context_anatomy_ts ON request_context_anatomy(ts);
+  `);
+  const anatomyCols = d.query("PRAGMA table_info(request_context_anatomy)").all() as Array<{ name: string }>;
+  if (!anatomyCols.some((c) => c.name === "conversation_fp")) {
+    d.exec("ALTER TABLE request_context_anatomy ADD COLUMN conversation_fp TEXT");
+  }
+  if (!anatomyCols.some((c) => c.name === "cache_control_count")) {
+    d.exec("ALTER TABLE request_context_anatomy ADD COLUMN cache_control_count INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!anatomyCols.some((c) => c.name === "tools_json")) {
+    d.exec("ALTER TABLE request_context_anatomy ADD COLUMN tools_json TEXT");
+  }
+  if (!anatomyCols.some((c) => c.name === "tail_saved_tokens")) {
+    d.exec("ALTER TABLE request_context_anatomy ADD COLUMN tail_saved_tokens INTEGER NOT NULL DEFAULT 0");
+  }
 }
 
 export function insertUsage(u: AccountUsage): void {
@@ -158,7 +241,30 @@ export function insertUsage(u: AccountUsage): void {
       u.monthly.status,
       u.monthly.resetsAt,
     );
-  getDb().query(`DELETE FROM usage_snapshots WHERE id <= (SELECT MAX(id) FROM usage_snapshots) - 20000`).run();
+  const now = Date.now();
+  if (now - lastUsagePrune >= USAGE_PRUNE_INTERVAL_MS) {
+    lastUsagePrune = now;
+    pruneUsageSnapshots(now);
+  }
+}
+
+const HOUR_MS = 3600_000;
+const USAGE_FULL_MS = 48 * HOUR_MS;
+const USAGE_MAX_MS = 90 * 24 * HOUR_MS;
+const USAGE_PRUNE_INTERVAL_MS = 10 * 60_000;
+let lastUsagePrune = 0;
+
+/** 保留策略：近 48h 全留；48h~90d 每账号每整点小时留 id 最大的一条；超 90d 删除。 */
+export function pruneUsageSnapshots(now: number = Date.now()): void {
+  const d = getDb();
+  d.query(`DELETE FROM usage_snapshots WHERE ts < ?1`).run(now - USAGE_MAX_MS);
+  d.query(
+    `DELETE FROM usage_snapshots
+     WHERE ts < ?1
+       AND id NOT IN (
+         SELECT MAX(id) FROM usage_snapshots WHERE ts < ?1 GROUP BY account_id, ts / ?2
+       )`,
+  ).run(now - USAGE_FULL_MS, HOUR_MS);
 }
 
 interface UsageRow {
@@ -199,7 +305,9 @@ export function usageHistory(
       `SELECT ts, rolling_pct, weekly_pct, monthly_pct FROM usage_snapshots WHERE account_id = ?1 ORDER BY ts DESC LIMIT ?2`,
     )
     .all(accountId, limit) as Array<{ ts: number; rolling_pct: number; weekly_pct: number; monthly_pct: number }>;
-  return rows.reverse().map((r) => ({ ts: r.ts, rolling: r.rolling_pct, weekly: r.weekly_pct, monthly: r.monthly_pct }));
+  return rows
+    .reverse()
+    .map((r) => ({ ts: r.ts, rolling: r.rolling_pct, weekly: r.weekly_pct, monthly: r.monthly_pct }));
 }
 
 export function upsertSession(sessionId: string, accountId: string, ts: number): void {
@@ -212,9 +320,10 @@ export function upsertSession(sessionId: string, accountId: string, ts: number):
 }
 
 export function getSession(sessionId: string): { accountId: string; updatedAt: number } | null {
-  const r = getDb().query(`SELECT account_id, updated_at FROM sessions WHERE session_id = ?1`).get(sessionId) as
-    | { account_id: string; updated_at: number }
-    | null;
+  const r = getDb().query(`SELECT account_id, updated_at FROM sessions WHERE session_id = ?1`).get(sessionId) as {
+    account_id: string;
+    updated_at: number;
+  } | null;
   return r ? { accountId: r.account_id, updatedAt: r.updated_at } : null;
 }
 
@@ -280,6 +389,71 @@ export function logRequest(e: RequestLogEntry): number | null {
         traceContext.getStore()?.id ?? null,
       );
     const id = Number(info.lastInsertRowid);
+    if (Number.isFinite(id) && e.status >= 200 && e.status < 300) {
+      const anatomy = getActivePayloadAnatomy();
+      if (anatomy) {
+        try {
+          getDb()
+            .query(
+              `INSERT OR REPLACE INTO request_context_anatomy (
+                request_id, ts, protocol, user_turns, step_turns, effective_turns, turn_mode,
+                message_count, tool_def_count, used_tool_count, tool_call_count, tool_result_count,
+                bloated_tool_count, duplicate_block_count, noise_block_count, max_single_tool_tokens,
+                raw_est_total_tokens, system_tokens, tools_tokens, unused_tools_tokens,
+                user_tokens, assistant_tokens, thinking_tokens, tool_calls_tokens, tool_results_tokens,
+                last1_tokens, last3_tokens, last5_tokens, last10_tokens, last20_tokens, older20_tokens,
+                duplicate_tokens, bloated_tool_tokens, noise_tokens, conversation_fp, cache_control_count,
+                tools_json, tail_saved_tokens
+              ) VALUES (
+                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
+                ?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38
+              )`,
+            )
+            .run(
+              id,
+              e.ts,
+              anatomy.protocol,
+              anatomy.userTurns,
+              anatomy.stepTurns,
+              anatomy.effectiveTurns,
+              anatomy.turnMode,
+              anatomy.messageCount,
+              anatomy.toolDefCount,
+              anatomy.usedToolCount,
+              anatomy.toolCallCount,
+              anatomy.toolResultCount,
+              anatomy.bloatedToolCount,
+              anatomy.duplicateBlockCount,
+              anatomy.noiseBlockCount,
+              anatomy.maxSingleToolTokens,
+              anatomy.rawEstTotalTokens,
+              anatomy.systemTokens,
+              anatomy.toolsTokens,
+              anatomy.unusedToolsTokens,
+              anatomy.userTokens,
+              anatomy.assistantTokens,
+              anatomy.thinkingTokens,
+              anatomy.toolCallsTokens,
+              anatomy.toolResultsTokens,
+              anatomy.last1TurnTokens,
+              anatomy.last3TurnsTokens,
+              anatomy.last5TurnsTokens,
+              anatomy.last10TurnsTokens,
+              anatomy.last20TurnsTokens,
+              anatomy.olderThan20TurnsTokens,
+              anatomy.duplicateTokens,
+              anatomy.bloatedToolTokens,
+              anatomy.noiseTokens,
+              anatomy.conversationFp,
+              anatomy.cacheControlCount,
+              anatomy.topTools?.length ? JSON.stringify(anatomy.topTools) : null,
+              anatomy.tailSavedTokens ?? 0,
+            );
+        } catch {
+          /* anatomy telemetry never blocks request logging */
+        }
+      }
+    }
     return Number.isFinite(id) ? id : null;
   } catch (err) {
     // telemetry must never break a proxied request
@@ -298,16 +472,7 @@ export function updateRequestTokens(id: number, u: TokenUsage): void {
              total_tokens=?6, token_estimated=?7, cache_read_known=?8
          WHERE id=?1`,
       )
-      .run(
-        id,
-        u.input,
-        u.output,
-        u.cacheRead,
-        u.cacheWrite,
-        u.total,
-        u.estimated ? 1 : 0,
-        u.cacheReadKnown ? 1 : 0,
-      );
+      .run(id, u.input, u.output, u.cacheRead, u.cacheWrite, u.total, u.estimated ? 1 : 0, u.cacheReadKnown ? 1 : 0);
   } catch (err) {
     console.error(`[openselect] updateRequestTokens failed: ${String(err)}`);
   }
@@ -324,11 +489,21 @@ export function updateRequestDuration(id: number, durationMs: number): void {
   }
 }
 
-export function updateRequestContentTiming(id: number, started: number, first: number, last: number, retryMs: number | null = null): void {
+export function updateRequestContentTiming(
+  id: number,
+  started: number,
+  first: number,
+  last: number,
+  retryMs: number | null = null,
+): void {
   try {
-    if (first >= started && last >= first) getDb().query("UPDATE requests SET first_content_ms=?2, generation_ms=?3, retry_ms=?4 WHERE id=?1")
-      .run(id, first - started, last > first ? last - first : null, retryMs);
-  } catch (err) { console.error(`[openselect] updateRequestContentTiming failed: ${String(err)}`); }
+    if (first >= started && last >= first)
+      getDb()
+        .query("UPDATE requests SET first_content_ms=?2, generation_ms=?3, retry_ms=?4 WHERE id=?1")
+        .run(id, first - started, last > first ? last - first : null, retryMs);
+  } catch (err) {
+    console.error(`[openselect] updateRequestContentTiming failed: ${String(err)}`);
+  }
 }
 
 export function recentRequests(limit = 50): Array<RequestLogEntry & { id: number }> {
@@ -508,12 +683,28 @@ export function statsByAccount(since: number, until: number, knownIds?: Set<stri
   // zen-local + "-"，其余合并成 __other__，避免统计页出现几十个“假账号”。
   const out = new Map<
     string,
-    { accountId: string; requests: number; ok: number; errors: number; latencySum: number; lastTs: number; models: Set<string> }
+    {
+      accountId: string;
+      requests: number;
+      ok: number;
+      errors: number;
+      latencySum: number;
+      lastTs: number;
+      models: Set<string>;
+    }
   >();
   for (const r of rows) {
     const raw = r.account_id ?? "-";
     const id = knownIds && !knownIds.has(raw) && raw !== "zen-local" && raw !== "-" ? "__other__" : raw;
-    const cur = out.get(id) ?? { accountId: id, requests: 0, ok: 0, errors: 0, latencySum: 0, lastTs: 0, models: new Set<string>() };
+    const cur = out.get(id) ?? {
+      accountId: id,
+      requests: 0,
+      ok: 0,
+      errors: 0,
+      latencySum: 0,
+      lastTs: 0,
+      models: new Set<string>(),
+    };
     cur.requests += Number(r.requests);
     cur.ok += Number(r.ok ?? 0);
     cur.errors += Number(r.errors ?? 0);
@@ -697,7 +888,9 @@ function mapTokenAgg(r: TokenAggRow): TokenAggregate {
     estimatedRequests: Number(r.estimated_requests ?? 0),
     inputTokens: Number(r.input_tokens ?? 0),
     outputTokens: Number(r.output_tokens ?? 0),
-    outputTokensPerSecond: r.speed_duration_ms ? Number(r.speed_output_tokens ?? 0) * 1000 / r.speed_duration_ms : null,
+    outputTokensPerSecond: r.speed_duration_ms
+      ? (Number(r.speed_output_tokens ?? 0) * 1000) / r.speed_duration_ms
+      : null,
     speedRequests: Number(r.speed_requests ?? 0),
     cacheReadTokens: Number(r.cache_read_tokens ?? 0),
     cacheKnownRequests: Number(r.cache_known_requests ?? 0),
@@ -713,7 +906,8 @@ function mapTokenAgg(r: TokenAggRow): TokenAggregate {
 
 /** 仅完整且真实上报用量的成功请求；不读取请求正文或账号信息。 */
 export function requestSpeedSamples(since: number, until: number): import("./speed_analysis").SpeedSample[] {
-  return getDb().query(`SELECT ts, ${EFFECTIVE_MODEL_SQL} AS model,
+  return getDb()
+    .query(`SELECT ts, ${EFFECTIVE_MODEL_SQL} AS model,
     COALESCE(NULLIF(provider, ''), 'unknown') AS provider,
     output_tokens AS outputTokens, duration_ms AS durationMs,
     first_content_ms AS firstContentMs, generation_ms AS generationMs, retry_ms AS retryMs,
@@ -881,12 +1075,16 @@ export function queryRequests(opts: RequestQueryOptions = {}): RequestQueryResul
     params.push(like, like);
   }
   if (opts.q) {
-    where.push("(session_id LIKE ? OR path LIKE ? OR error LIKE ? OR model LIKE ? OR served_model LIKE ? OR account_id LIKE ?)");
+    where.push(
+      "(session_id LIKE ? OR path LIKE ? OR error LIKE ? OR model LIKE ? OR served_model LIKE ? OR account_id LIKE ?)",
+    );
     const like = `%${opts.q}%`;
     params.push(like, like, like, like, like, like);
   }
   const w = where.join(" AND ");
-  const totalRow = getDb().query(`SELECT COUNT(*) AS c FROM requests WHERE ${w}`).get(...params) as { c: number };
+  const totalRow = getDb()
+    .query(`SELECT COUNT(*) AS c FROM requests WHERE ${w}`)
+    .get(...params) as { c: number };
   const sumRow = getDb()
     .query(
       `SELECT COUNT(*) AS requests,
@@ -1028,7 +1226,9 @@ export function switchSummary(
     )
     .get(since, until) as { total: number; rebinds: number | null; failovers: number | null };
   const reasonRows = getDb()
-    .query(`SELECT reason, COUNT(*) AS c FROM switches WHERE ts >= ? AND ts < ? GROUP BY reason ORDER BY c DESC LIMIT 6`)
+    .query(
+      `SELECT reason, COUNT(*) AS c FROM switches WHERE ts >= ? AND ts < ? GROUP BY reason ORDER BY c DESC LIMIT 6`,
+    )
     .all(since, until) as Array<{ reason: string; c: number }>;
   return {
     total: Number(sumRow.total),
@@ -1042,7 +1242,9 @@ export function switchSummary(
  * 按接入（客户端）汇总最近窗口内的请求数与最近一次实际服务的账号。
  * 窗口取最近 limit 条请求（与面板「最近请求」口径一致）。
  */
-export function clientStats(limit = 500): Array<{ client: string; requests: number; lastAccountId: string | null; lastAt: number }> {
+export function clientStats(
+  limit = 500,
+): Array<{ client: string; requests: number; lastAccountId: string | null; lastAt: number }> {
   // 请求数按窗口内全部请求统计；「最近服务的账号」只取**成功**请求
   // （失败请求的 account_id 记的是尝试链 "a → b → c" 或 "-"，不是账号 id）
   const rows = getDb()
@@ -1070,7 +1272,12 @@ export function clientStats(limit = 500): Array<{ client: string; requests: numb
     .all(limit) as Array<{ client: string | null; requests: number }>;
   const out = new Map<string, { client: string; requests: number; lastAccountId: string | null; lastAt: number }>();
   for (const c of counts) {
-    out.set(c.client ?? "other", { client: c.client ?? "other", requests: Number(c.requests), lastAccountId: null, lastAt: 0 });
+    out.set(c.client ?? "other", {
+      client: c.client ?? "other",
+      requests: Number(c.requests),
+      lastAccountId: null,
+      lastAt: 0,
+    });
   }
   for (const r of rows) {
     const key = r.client ?? "other";
@@ -1088,7 +1295,9 @@ export function clientStats(limit = 500): Array<{ client: string; requests: numb
 export function logSwitch(e: SwitchLogEntry): void {
   try {
     getDb()
-      .query(`INSERT INTO switches (ts, session_id, from_account, to_account, reason, detail) VALUES (?1,?2,?3,?4,?5,?6)`)
+      .query(
+        `INSERT INTO switches (ts, session_id, from_account, to_account, reason, detail) VALUES (?1,?2,?3,?4,?5,?6)`,
+      )
       .run(e.ts, e.sessionId, e.fromAccount, e.toAccount, e.reason, e.detail);
   } catch (err) {
     // telemetry must never break a proxied request
@@ -1154,11 +1363,12 @@ export function pollutedUsageRows(db: Database, beforeTs?: number): PollutedUsag
  * db 必须显式传入（CLI 传 getDb()，测试传独立台账）——避免"漏传参数就写默认台账"的形状。
  * beforeTs 默认只处理 USAGE_SCALE_FIXED_AT 之前的行（旧解析器生效期），防止误伤将来合法的 100%+ok 行。
  */
-export function repairPollutedUsage(opts: {
-  apply: boolean;
-  db: Database;
-  beforeTs?: number;
-}): { scanned: number; fixed: number; byWindow: Record<string, number>; accounts: string[] } {
+export function repairPollutedUsage(opts: { apply: boolean; db: Database; beforeTs?: number }): {
+  scanned: number;
+  fixed: number;
+  byWindow: Record<string, number>;
+  accounts: string[];
+} {
   const { apply, db, beforeTs } = opts;
   const rows = pollutedUsageRows(db, beforeTs ?? USAGE_SCALE_FIXED_AT);
   const byWindow: Record<string, number> = {};
@@ -1222,9 +1432,7 @@ export function lastAlert(
     .query(
       `SELECT ts, percent, active, status FROM alerts WHERE account_id = ?1 AND window = ?2 AND threshold = ?3 ORDER BY ts DESC LIMIT 1`,
     )
-    .get(accountId, window, threshold) as
-    | { ts: number; percent: number; active: number; status: string | null }
-    | null;
+    .get(accountId, window, threshold) as { ts: number; percent: number; active: number; status: string | null } | null;
   if (!r) return null;
   return { ts: r.ts, percent: r.percent, active: !!r.active, status: r.status };
 }
@@ -1243,9 +1451,7 @@ export function disarmAlert(accountId: string, window: string, threshold: number
 /** 最近告警历史（新 → 旧，含已回落的记录） */
 export function recentAlerts(limit = 20, db?: Database): AlertRow[] {
   const rows = (db ?? getDb())
-    .query(
-      `SELECT ts, account_id, window, threshold, percent, active, status FROM alerts ORDER BY ts DESC LIMIT ?1`,
-    )
+    .query(`SELECT ts, account_id, window, threshold, percent, active, status FROM alerts ORDER BY ts DESC LIMIT ?1`)
     .all(limit) as Array<{
     ts: number;
     account_id: string;
@@ -1271,7 +1477,7 @@ export function setState(s: Partial<AccountState> & { accountId: string }): void
   const next: AccountState = {
     accountId: s.accountId,
     cooldownUntil: s.cooldownUntil ?? cur?.cooldownUntil ?? 0,
-    lastError: s.lastError !== undefined ? s.lastError : cur?.lastError ?? null,
+    lastError: s.lastError !== undefined ? s.lastError : (cur?.lastError ?? null),
     lastUsed: s.lastUsed ?? cur?.lastUsed ?? 0,
     invalid: s.invalid ?? cur?.invalid ?? false,
   };
@@ -1285,9 +1491,13 @@ export function setState(s: Partial<AccountState> & { accountId: string }): void
 }
 
 export function getState(accountId: string): AccountState | null {
-  const r = getDb().query(`SELECT * FROM account_state WHERE account_id = ?1`).get(accountId) as
-    | { account_id: string; cooldown_until: number; last_error: string | null; last_used: number; invalid: number }
-    | null;
+  const r = getDb().query(`SELECT * FROM account_state WHERE account_id = ?1`).get(accountId) as {
+    account_id: string;
+    cooldown_until: number;
+    last_error: string | null;
+    last_used: number;
+    invalid: number;
+  } | null;
   if (!r) return null;
   return {
     accountId: r.account_id,

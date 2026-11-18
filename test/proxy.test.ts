@@ -58,6 +58,35 @@ let model404NotFound = false;
 let model404Generic = false;
 /** 所有账号对 kimi-k3 返回 404「... not found in the routing table」（网关路由错误 → 不换号） */
 let model404Route = false;
+let nativeGenerateError = false;
+let nativeUsageMissing = false;
+const nativeResponse = JSON.stringify({
+  candidates: [
+    {
+      content: {
+        role: "model",
+        parts: [
+          { text: "synthetic" },
+          { thoughtSignature: "fake-signature", functionCall: { name: "lookup", args: { id: 1 } } },
+        ],
+      },
+    },
+  ],
+  usageMetadata: {
+    promptTokenCount: 100,
+    cachedContentTokenCount: 80,
+    candidatesTokenCount: 10,
+    thoughtsTokenCount: 10,
+    toolUsePromptTokenCount: 5,
+    totalTokenCount: 125,
+  },
+});
+const nativeMissingResponse = JSON.stringify({
+  candidates: [{ content: { role: "model", parts: [{ text: "synthetic" }] } }],
+  usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 3 },
+});
+const nativeErrorResponse = '{ "error": { "message": "synthetic rejection" }, "unknown": { "keep": true } }\n';
+const nativeSse = `data: ${nativeResponse}\n\n`;
 
 const upstream = Bun.serve({
   hostname: "127.0.0.1",
@@ -94,9 +123,28 @@ const upstream = Bun.serve({
       userAgent: req.headers.get("user-agent") ?? "",
     });
 
+    if (model === "native-alpha" && url.pathname.endsWith(":countTokens")) {
+      return Response.json({ totalTokens: 17 }); // Synthetic upstream response, not a local estimate.
+    }
+    if (model === "native-alpha" && url.pathname.endsWith(":generateContent")) {
+      if (nativeGenerateError)
+        return new Response(nativeErrorResponse, { status: 400, headers: { "content-type": "application/json" } });
+      return new Response(nativeUsageMissing ? nativeMissingResponse : nativeResponse, {
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+    if (model === "native-alpha" && url.pathname.endsWith(":streamGenerateContent")) {
+      return new Response(nativeSse, { headers: { "content-type": "text/event-stream; charset=utf-8" } });
+    }
     if (url.pathname.includes("gzip-test")) {
       const gz = Bun.gzipSync(Buffer.from("hello-gzip"));
       return new Response(gz, { headers: { "content-type": "text/plain", "content-encoding": "gzip" } });
+    }
+    if (model === "gemini-4-argon-contributor" && url.pathname.endsWith(":generateContent")) {
+      return Response.json({
+        candidates: [{ content: { role: "model", parts: [{ text: "argon-go-ok" }] }, finishReason: "STOP" }],
+        usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 4, totalTokenCount: 16 },
+      });
     }
     if (url.pathname.endsWith(":streamGenerateContent")) {
       return new Response("data: google-chunk\n\n", { headers: { "content-type": "text/event-stream" } });
@@ -147,7 +195,11 @@ const upstream = Bun.serve({
       // 2xx 后首字节前断流：声明了长度但提前结束
       return new Response("data: partial\n\n", { headers: { "content-type": "text/event-stream" } });
     }
-    if (freeOnlyKeys.length > 0 && model === "longcat-2.5-preview-free" && !freeOnlyKeys.some((k) => effective.endsWith(k))) {
+    if (
+      freeOnlyKeys.length > 0 &&
+      model === "longcat-2.5-preview-free" &&
+      !freeOnlyKeys.some((k) => effective.endsWith(k))
+    ) {
       return Response.json(
         { error: { type: "server_error", message: "Upstream request failed: Endpoint is unavailable." } },
         { status: 404 },
@@ -184,7 +236,10 @@ const upstream = Bun.serve({
       );
     }
     if (model404Route && model === "kimi-k3") {
-      return Response.json({ error: { message: "The model endpoint was not found in the routing table" } }, { status: 404 });
+      return Response.json(
+        { error: { message: "The model endpoint was not found in the routing table" } },
+        { status: 404 },
+      );
     }
     if (model404Unavailable && effective.endsWith("key2") && model === "glm-5.2") {
       return Response.json(
@@ -227,7 +282,9 @@ const upstream = Bun.serve({
     if (model === "kimi-k2.6" && url.pathname.endsWith("/openai/v1/chat/completions")) {
       return Response.json({ error: { type: "invalid_request_error", message: "bad input" } }, { status: 400 });
     }
-    return new Response("data: ok\n\n", { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
+    return new Response("data: ok\n\n", {
+      headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+    });
   },
 });
 
@@ -327,7 +384,9 @@ describe("proxy", () => {
       expect(rt.state("a1").cooldownUntil).toBeLessThanOrEqual(Date.now() + 5_000);
       expect(rt.modelDenied("a1", "glm-5.2", "chat")).toBeNull();
       expect(rt.getSessionAccount("sess-bare-429")).toBe("a2");
-      expect(recentSwitches(50).some((s) => s.reason === "429" && s.fromAccount === "a1" && s.toAccount === "a2")).toBe(true);
+      expect(recentSwitches(50).some((s) => s.reason === "429" && s.fromAccount === "a1" && s.toAccount === "a2")).toBe(
+        true,
+      );
     } finally {
       key1Behavior = saved;
       paidBare429OnA1 = false;
@@ -422,10 +481,19 @@ describe("proxy", () => {
         messages: [
           { role: "user", content: "Describe the image" },
           { role: "assistant", content: [{ type: "tool_use", id: "img1", name: "read", input: {} }] },
-          { role: "user", content: [{ type: "tool_result", tool_use_id: "img1", content: [
-            { type: "text", text: "Loaded" },
-            { type: "image", source: { type: "base64", media_type: "image/png", data: image } },
-          ] }] },
+          {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "img1",
+                content: [
+                  { type: "text", text: "Loaded" },
+                  { type: "image", source: { type: "base64", media_type: "image/png", data: image } },
+                ],
+              },
+            ],
+          },
         ],
       }),
     });
@@ -452,8 +520,22 @@ describe("proxy", () => {
   test("over-threshold/new session: fallback prefers healthy cooling account over over-threshold", async () => {
     const savedA2 = rt.usages.get("a2");
     try {
-      rt.setUsage({ accountId: "a2", ts: Date.now(), rolling: { percent: 0, status: "active", resetsAt: null }, weekly: { percent: 0.98, status: "active", resetsAt: null }, monthly: { percent: 0.5, status: "active", resetsAt: null } });
-      const d = pickAccount({ accounts: cfg.accounts, states: rt.states, usages: rt.usages, sessionAccount: null, free: false, now: Date.now(), switchAt: cfg.policy.switchAt });
+      rt.setUsage({
+        accountId: "a2",
+        ts: Date.now(),
+        rolling: { percent: 0, status: "active", resetsAt: null },
+        weekly: { percent: 0.98, status: "active", resetsAt: null },
+        monthly: { percent: 0.5, status: "active", resetsAt: null },
+      });
+      const d = pickAccount({
+        accounts: cfg.accounts,
+        states: rt.states,
+        usages: rt.usages,
+        sessionAccount: null,
+        free: false,
+        now: Date.now(),
+        switchAt: cfg.policy.switchAt,
+      });
       expect(d?.accountId).toBe("a1"); // a1 healthy but cooling; a2 over threshold
       expect(d?.reason).toBe("fallback");
     } finally {
@@ -539,6 +621,239 @@ describe("proxy", () => {
     expect(seen[seen.length - 1]!.path).toBe("/inference/go/anthropic/v1/messages/count_tokens");
   });
 
+  test("Gemini query credentials never reach the upstream or request metadata", async () => {
+    const nativeRt = new Runtime({ ...cfg, accounts: [mkAccount("native-auth-fixture", "key2")] }, await loadCatalog());
+    const nativeProxy = startProxy(nativeRt, { port: 0 });
+    const nativeBase = `http://127.0.0.1:${nativeProxy.server.port}`;
+    const payload = JSON.stringify({
+      contents: [
+        {
+          role: "user",
+          parts: [{ text: "synthetic" }, { thoughtSignature: "opaque", functionCall: { name: "f", args: { a: 1 } } }],
+        },
+      ],
+    });
+    const query =
+      "alt=sse&key=fake-client-query-one&tag=one&%6b%65%79=fake-client-query-two&tag=two&$key=fake-client-query-four&%24%6b%65%79=fake-client-query-five&businessKey=keep&Key=case-sensitive&token=keep&pageToken=opaque-page&space=a%20b&key=fake-client-query-three";
+    const expectedQuery =
+      "alt=sse&tag=one&tag=two&businessKey=keep&Key=case-sensitive&token=keep&pageToken=opaque-page&space=a%20b";
+    const headers = { "content-type": "application/json", "x-goog-api-key": "fake-client-header" };
+    const captured: string[] = [];
+    const oldLog = console.log,
+      oldWarn = console.warn,
+      oldError = console.error;
+    console.log =
+      console.warn =
+      console.error =
+        (...args: unknown[]) => {
+          captured.push(args.map(String).join(" "));
+        };
+    try {
+      const before = seen.length;
+      const response = await fetch(`${nativeBase}/v1beta/models/native-alpha:streamGenerateContent?${query}`, {
+        method: "POST",
+        headers,
+        body: payload,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(nativeSse);
+      const request = seen.slice(before).at(-1)!;
+      expect(request.body).toBe(payload);
+      expect(request.googKey).toBe("key2");
+      expect(request.path).toBe(
+        `/inference/go/google/v1beta/models/native-alpha:streamGenerateContent?${expectedQuery}`,
+      );
+
+      nativeGenerateError = true;
+      const failed = await fetch(`${nativeBase}/v1beta/models/native-alpha:generateContent?${query}`, {
+        method: "POST",
+        headers,
+        body: payload,
+      });
+      expect(failed.status).toBe(400);
+      expect(await failed.text()).toBe(nativeErrorResponse);
+      expect(seen.at(-1)!.path).toBe(
+        `/inference/go/google/v1beta/models/native-alpha:generateContent?${expectedQuery}`,
+      );
+      nativeGenerateError = false;
+      const onlyKey = await fetch(
+        `${nativeBase}/v1beta/models/native-alpha:generateContent?%6Bey=fake-client-query-only`,
+        { method: "POST", headers, body: payload },
+      );
+      expect(onlyKey.status).toBe(200);
+      await onlyKey.text();
+      expect(seen.at(-1)!.path).toBe("/inference/go/google/v1beta/models/native-alpha:generateContent");
+      const otherFamily = await fetch(`${nativeBase}/v1/chat/completions?key=business-value&tag=one&tag=two`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "glm-5.2", messages: [] }),
+      });
+      expect(otherFamily.status).toBe(200);
+      await otherFamily.text();
+      expect(seen.at(-1)!.path).toBe("/inference/go/openai/v1/chat/completions?key=business-value&tag=one&tag=two");
+      const { readTraces } = await import("../src/request_trace");
+      const metadata = JSON.stringify({
+        success: readTraces(response.headers.get("x-openselect-request-id")!),
+        failure: readTraces(failed.headers.get("x-openselect-request-id")!),
+        requests: recentRequests(20),
+        captured,
+      });
+      expect(metadata).not.toContain("fake-client-query");
+      expect(metadata).not.toContain("fake-client-header");
+    } finally {
+      nativeGenerateError = false;
+      nativeProxy.server.stop(true);
+      console.log = oldLog;
+      console.warn = oldWarn;
+      console.error = oldError;
+    }
+  });
+
+  test("Gemini discovery lists configured native snapshot without live probes and preserves generation", async () => {
+    const catalog = await loadCatalog();
+    const existingGoogleIds = Object.entries(catalog.models)
+      .filter(([, info]) => info.family === "google")
+      .map(([id]) => id);
+    const ids = [...new Set([...existingGoogleIds, "native-alpha", "native-stale", "gemini-impostor", "coding-auto"])];
+    const saved = new Map(ids.map((id) => [id, catalog.models[id]]));
+    for (const id of existingGoogleIds) delete catalog.models[id];
+    const entry = (id: string, name: string, family: "google" | "openai") => ({
+      id,
+      name,
+      family,
+      free: false,
+      cost: { input: 0, output: 0 },
+    });
+    catalog.models["native-alpha"] = entry("native-alpha", "Native Alpha", "google");
+    catalog.models["native-stale"] = entry("native-stale", "Native Stale", "google");
+    catalog.models["gemini-impostor"] = entry("gemini-impostor", "Looks Like Gemini", "openai");
+    catalog.models["coding-auto"] = entry("coding-auto", "Other Provider", "google");
+    const nativeRt = new Runtime({ ...cfg, accounts: [mkAccount("native-fixture", "key2")] }, catalog);
+    nativeRt.state("native-fixture").cooldownUntil = Date.now() + 60_000;
+    nativeRt.usages.set("native-fixture", {
+      accountId: "native-fixture",
+      ts: Date.now(),
+      rolling: { percent: 0.99, status: "active", resetsAt: null },
+      weekly: { percent: 0.99, status: "active", resetsAt: null },
+      monthly: { percent: 0.99, status: "active", resetsAt: null },
+    });
+    const nativeProxy = startProxy(nativeRt, { port: 0 });
+    const nativeBase = `http://127.0.0.1:${nativeProxy.server.port}`;
+    const before = seen.length;
+    try {
+      const list = await fetch(`${nativeBase}/v1beta/models`);
+      expect(list.status).toBe(200);
+      const body = (await list.json()) as { models?: unknown };
+      expect(body.models).toEqual([
+        { name: "models/native-alpha", displayName: "Native Alpha" },
+        { name: "models/native-stale", displayName: "Native Stale" },
+      ]);
+      expect(list.headers.get("x-openselect-catalog-source")).toBe("snapshot");
+      expect(seen.length).toBe(before); // Discovery never probes accounts or treats temporary quota as model absence.
+      const { handleProxyRequest } = await import("../src/proxy");
+      const noGoRt = new Runtime({ ...cfg, accounts: [] }, catalog);
+      const noGo = await handleProxyRequest(noGoRt, new Request("http://127.0.0.1/v1beta/models"));
+      expect(noGo.status).toBe(200);
+      expect(await noGo.json()).toEqual({ models: [] });
+      nativeRt.state("native-fixture").cooldownUntil = 0;
+      nativeRt.usages.delete("native-fixture");
+
+      const payload = JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: "synthetic" },
+              { thoughtSignature: "opaque", functionCall: { name: "lookup", args: { id: 1 } } },
+              { inlineData: { mimeType: "image/png", data: "ZmFrZQ==" } },
+              { futurePart: { preserve: true } },
+            ],
+          },
+        ],
+        tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+      });
+      const headers = { "content-type": "application/json; charset=utf-8", "x-goog-api-key": "fake-client-key" };
+      const generated = await fetch(`${nativeBase}/v1beta/models/native-alpha:generateContent`, {
+        method: "POST",
+        headers,
+        body: payload,
+      });
+      expect(generated.status).toBe(200);
+      expect(await generated.text()).toBe(nativeResponse);
+      const request = seen.at(-1)!;
+      expect(request.path).toBe("/inference/go/google/v1beta/models/native-alpha:generateContent");
+      expect(request.body).toBe(payload);
+      expect(request.googKey).toBe("key2");
+      const row = recentRequests(20).find(
+        (r) => r.accountId === "native-fixture" && r.path.endsWith(":generateContent"),
+      );
+      expect(row).toMatchObject({
+        inputTokens: 20,
+        outputTokens: 10,
+        cacheReadTokens: 80,
+        cacheWriteTokens: null,
+        totalTokens: 125,
+      });
+      const { readTraces } = await import("../src/request_trace");
+      expect(readTraces(generated.headers.get("x-openselect-request-id")!)).toMatchObject({
+        geminiUsage: { thoughtsTokenCount: 10, toolUsePromptTokenCount: 5, totalTokenCount: 125 },
+      });
+
+      const stream = await fetch(`${nativeBase}/v1beta/models/native-alpha:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers,
+        body: payload,
+      });
+      expect(stream.status).toBe(200);
+      expect(stream.headers.get("content-type")).toContain("text/event-stream");
+      expect(await stream.text()).toBe(nativeSse);
+      expect(seen.at(-1)!.body).toBe(payload);
+      expect(seen.at(-1)!.path).toBe("/inference/go/google/v1beta/models/native-alpha:streamGenerateContent?alt=sse");
+      nativeUsageMissing = true;
+      const missing = await fetch(`${nativeBase}/v1beta/models/native-alpha:generateContent`, {
+        method: "POST",
+        headers: { ...headers, "x-opencode-session": "gemini-missing-usage" },
+        body: payload,
+      });
+      expect(missing.status).toBe(200);
+      expect(await missing.text()).toBe(nativeMissingResponse);
+      const missingRow = recentRequests(20).find((r) => r.sessionId === "gemini-missing-usage");
+      expect(missingRow).toMatchObject({
+        inputTokens: null,
+        outputTokens: 3,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        totalTokens: null,
+      });
+      expect(readTraces(missing.headers.get("x-openselect-request-id")!)).toMatchObject({
+        geminiUsage: {
+          promptTokenCount: 12,
+          cachedContentTokenCount: null,
+          candidatesTokenCount: 3,
+          thoughtsTokenCount: null,
+          totalTokenCount: null,
+        },
+      });
+      expect(seen.slice(before).some((s) => s.path.includes(":countTokens"))).toBe(false);
+      const counted = await fetch(`${nativeBase}/v1beta/models/native-alpha:countTokens`, {
+        method: "POST",
+        headers,
+        body: payload,
+      });
+      expect(counted.status).toBe(200);
+      expect(await counted.json()).toEqual({ totalTokens: 17 });
+      expect(seen.at(-1)!.path).toBe("/inference/go/google/v1beta/models/native-alpha:countTokens");
+      expect(seen.at(-1)!.body).toBe(payload);
+    } finally {
+      nativeUsageMissing = false;
+      nativeProxy.server.stop(true);
+      for (const [id, value] of saved) {
+        if (value) catalog.models[id] = value;
+        else delete catalog.models[id];
+      }
+    }
+  });
+
   test("GET /v1/models 本地统一清单（含 free 标记，不触发上游）", async () => {
     const before = seen.length;
     const r = await fetch(`${base}/v1/models`);
@@ -579,7 +894,11 @@ describe("proxy", () => {
 
     const r2 = await fetch(`${base}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer dummy-cred", "x-opencode-session": "sess-keep" },
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dummy-cred",
+        "x-opencode-session": "sess-keep",
+      },
       body: JSON.stringify({ model: "glm-5.2", messages: [] }),
     });
     expect(r2.status).toBe(200);
@@ -894,7 +1213,6 @@ describe("proxy", () => {
     const rt3 = new Runtime(cfg3, await loadCatalog());
     expect(rt3.usages.get("a3")).toBeUndefined();
   });
-
 });
 
 describe("protocol translation (/v1/messages → openai/chat)", () => {
@@ -1150,9 +1468,9 @@ describe("protocol translation (/v1/messages → openai/chat)", () => {
     expect(seen.length).toBe(before);
   });
 
-  test("google 模型经 /v1/messages → 本地 400，零上游请求", async () => {
-    const before = seen.length;
-    const r = await fetch(`${base}/v1/messages`, {
+  test("google 模型经 /v1/messages → 翻译为 /google/v1beta/...:generateContent；不支持的 URL 图片本地 400 零上游请求", async () => {
+    prepHealthyA1();
+    const okRes = await fetch(`${base}/v1/messages`, {
       method: "POST",
       headers: anthropicHeaders("xlate-google"),
       body: JSON.stringify({
@@ -1161,9 +1479,29 @@ describe("protocol translation (/v1/messages → openai/chat)", () => {
         messages: [{ role: "user", content: "hi" }],
       }),
     });
-    expect(r.status).toBe(400);
-    const j = (await r.json()) as any;
-    expect(j.error.message).toContain("Google");
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as { content?: Array<{ text?: string }> };
+    expect(okJson.content?.[0]?.text).toBe("argon-go-ok");
+    const s = seen[seen.length - 1];
+    expect(s?.path).toBe("/inference/go/google/v1beta/models/gemini-4-argon-contributor:generateContent");
+    expect(s?.googKey).toBe("key1");
+
+    const before = seen.length;
+    const badRes = await fetch(`${base}/v1/messages`, {
+      method: "POST",
+      headers: anthropicHeaders("xlate-google"),
+      body: JSON.stringify({
+        model: "gemini-4-argon-contributor",
+        max_tokens: 16,
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }],
+          },
+        ],
+      }),
+    });
+    expect(badRes.status).toBe(400);
     expect(seen.length).toBe(before);
   });
 
@@ -1296,12 +1634,7 @@ describe("404 的两种语义（AC-CDX P2-4）", () => {
     // 独立池：4 个账号（都指向同一个 mock 上游），验证"最多扫 3 个"
     const poolCfg: Config = {
       ...cfg,
-      accounts: [
-        mkAccount("b1", "key1"),
-        mkAccount("b2", "key2"),
-        mkAccount("b3", "key3"),
-        mkAccount("b4", "key4"),
-      ],
+      accounts: [mkAccount("b1", "key1"), mkAccount("b2", "key2"), mkAccount("b3", "key3"), mkAccount("b4", "key4")],
     };
     const poolRt = new Runtime(poolCfg, await loadCatalog());
     const poolProxy = startProxy(poolRt, { port: 0 });
@@ -1590,8 +1923,12 @@ describe("兜底模式的剩余失败路径（AC-CDX P2-1/P2-2/P2-3 回归）", 
     const poolCfg: Config = {
       ...cfg,
       accounts: [
-        mkAccount("c1", "key1"), mkAccount("c2", "key2"), mkAccount("c3", "key3"),
-        mkAccount("c4", "key4"), mkAccount("c5", "key5"), mkAccount("c6", "key6"),
+        mkAccount("c1", "key1"),
+        mkAccount("c2", "key2"),
+        mkAccount("c3", "key3"),
+        mkAccount("c4", "key4"),
+        mkAccount("c5", "key5"),
+        mkAccount("c6", "key6"),
       ],
     };
     const poolRt = new Runtime(poolCfg, await loadCatalog());

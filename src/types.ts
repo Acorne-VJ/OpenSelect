@@ -25,6 +25,25 @@ export interface Account {
   plan?: string;
   /** 仅兜底：正常轮换不选它，只有其它账号/供应商都不可用时才使用 */
   fallbackOnly?: boolean;
+  /** 订阅开始时间（epoch ms）；窗口额度制套餐据此推算 7 天窗口与计费月 */
+  periodStart?: number;
+  /** Google 官方（integration=google-api）月度赠金护栏上限（USD）；缺省按 plan 档位推导 */
+  monthlyBudgetUsd?: number;
+  /** ChatGPT 账号登录（integration=chatgpt）；key 同步为当前 access_token */
+  oauth?: ChatGptOAuth;
+}
+
+export interface ChatGptOAuth {
+  accessToken: string;
+  refreshToken: string;
+  idToken: string;
+  /** chatgpt-account-id 请求头 */
+  accountId: string;
+  planType?: string;
+  email?: string;
+  /** access_token 过期时间（epoch ms） */
+  expiresAt: number;
+  lastRefresh: number;
 }
 
 export interface PolicyConfig {
@@ -76,9 +95,50 @@ export interface PolicyConfig {
   alertQuiet?: { from: string; to: string };
   /** 邮件通道：极简 SMTP（明文传输，建议内网自建） */
   alertEmail?: { to: string[]; from: string; host: string; port: number };
+  /** 主动省 Token 与智能错峰调度引擎配置 */
+  tokenOptimizer?: TokenOptimizerConfig;
+}
+
+export interface TokenOptimizerConfig {
+  /** OpenCode Go 2× 高峰期自动错峰（新会话优先切 1× 平价 OpenDesign 或 0.5× 非高峰 Z.ai，不拆已有热缓存会话） */
+  peakDodge?: boolean;
+  /** 临期窗口收割机（距重置 <24h 且剩余 >25% 的包月窗口优先承接新会话，避免沉没额度作废） */
+  expiringHarvester?: boolean;
+  /** 双水位缓存锁号护栏（新会话在 88% 软水位提前绕行，把 88%–97% 缓冲留给已建缓存的老会话跑完） */
+  softWatermarkEnabled?: boolean;
+  /** 新会话软水位比例（0.70..0.95，默认 0.88） */
+  softWatermark?: number;
+  /** 尾部超大工具输出无损折叠（仅压缩最后一轮新追加的超阈值 tool_result，绝不动前序 1..N-1 历史，100% 保住前缀缓存） */
+  tailGuard?: boolean;
+  /** 单次尾部工具结果折叠阈值（Token，默认 16000） */
+  tailGuardMaxTokens?: number;
+  /** 轻量轮次自适应推理强度（客户端未显式指定时，常规短工具回传由 max 降为 medium 减少长思考空转） */
+  adaptiveEffort?: boolean;
+}
+
+export type CustomRouteProvider = "opencode-go" | import("./providers").ProviderId;
+
+export interface CustomRouteCandidate {
+  id: string;
+  provider: CustomRouteProvider;
+  model: string;
+  enabled: boolean;
+  accounts: { mode: "all" } | { mode: "ids"; ids: string[] };
+  /** Explicit assertion identifying the same underlying model across providers. */
+  modelIdentity?: string;
+}
+
+export interface CustomRoute {
+  id: string;
+  name: string;
+  enabled: boolean;
+  version: number;
+  mode: "same-model" | "cross-model";
+  candidates: CustomRouteCandidate[];
 }
 
 export interface Config {
+  customRoutes?: CustomRoute[];
   version: number;
   upstream: { base: string };
   proxy: { host: string; port: number };
@@ -145,7 +205,17 @@ export interface ModelInfo {
   /** Known input modalities; omitted when the upstream capability is not verified. */
   inputModalities?: Array<"text" | "image">;
   /** 直连供应商（opencode-go 之外的 provider 路由） */
-  provider?: "opencode-go" | "zai" | "minimax" | "deepseek" | "commandcode" | "ollama" | "auto";
+  provider?:
+    | "opencode-go"
+    | "zai"
+    | "minimax"
+    | "deepseek"
+    | "commandcode"
+    | "ollama"
+    | "opendesign"
+    | "chatgpt"
+    | "google"
+    | "auto";
   /** 实际发给上游的模型 ID（别名与上游不同时使用） */
   upstreamModel?: string;
   /** 该模型的默认推理强度 */

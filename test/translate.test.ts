@@ -93,7 +93,7 @@ describe("translateAnthropicRequest", () => {
   test("system blocks 拼接；缺省 max_tokens=4096", () => {
     const tr = translateAnthropicRequest(
       {
-        system: [{ type: "text", text: "A" }, { type: "image" }, { type: "text", text: "B" }],
+        system: [{ type: "text", text: "A" }, { type: "text", text: "B" }],
         messages: [{ role: "user", content: [] }],
       },
       "m",
@@ -233,6 +233,73 @@ describe("translateAnthropicRequest", () => {
     expectTc({ type: "any" }, "required");
     expectTc({ type: "none" }, "none");
     expectTc({ type: "tool", name: "Bash" }, { type: "function", function: { name: "Bash" } });
+  });
+
+  const unsupportedHistoryCases: Array<[string, AnyRec, string]> = [
+    ["mixed redacted", { messages: [{ role: "assistant", content: [{ type: "text", text: "visible" }, { type: "redacted_thinking", data: "secret-redacted" }] }] }, "deepseek-test"],
+    ["mixed unknown", { messages: [{ role: "user", content: [{ type: "text", text: "visible" }, { type: "future_extension", value: "secret-extension" }] }] }, "m"],
+    ["singleton unknown message", { messages: [{ role: "user", content: { type: "future_extension", value: "secret-extension" } }] }, "m"],
+    ["singleton unknown system", { system: { type: "future_extension", value: "secret-system" }, messages: [] }, "m"],
+    ["singleton unknown mid-conversation system", { messages: [{ role: "system", content: { type: "future_extension", value: "secret-system" } }] }, "m"],
+    ["singleton unknown tool result", { messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: { type: "future_extension", value: "secret-tool" } }] }] }, "m"],
+    ["system unknown", { system: [{ type: "text", text: "visible" }, { type: "future_extension", value: "secret-system" }], messages: [] }, "m"],
+    ["system image", { system: [{ type: "text", text: "visible" }, { type: "image", source: { type: "url", url: "secret-url" } }], messages: [] }, "m"],
+    ["mid-conversation system unknown", { messages: [{ role: "system", content: [{ type: "text", text: "visible" }, { type: "future_extension", value: "secret-system" }] }] }, "m"],
+    ["nested tool result unknown", { messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: [{ type: "text", text: "visible" }, { type: "future_extension", value: "secret-tool" }] }] }] }, "m"],
+    ["wrong-role tool", { messages: [{ role: "user", content: [{ type: "text", text: "visible" }, { type: "tool_use", id: "call_1", name: "F", input: {} }] }] }, "m"],
+    ["unknown image source", { messages: [{ role: "user", content: [{ type: "image", source: { type: "future_source", data: "secret-image" } }] }] }, "m"],
+    ["unsupported thinking model", { messages: [{ role: "assistant", content: [{ type: "thinking", thinking: "secret-reasoning", signature: "" }, { type: "text", text: "visible" }] }] }, "m"],
+    ["signed thinking", { messages: [{ role: "assistant", content: [{ type: "thinking", thinking: "secret-reasoning", signature: "secret-signature" }, { type: "text", text: "visible" }] }] }, "deepseek-test"],
+    ["reasoning-only history", { messages: [{ role: "assistant", content: [{ type: "thinking", thinking: "secret-reasoning", signature: "" }] }] }, "deepseek-test"],
+  ];
+  for (const [label, input, model] of unsupportedHistoryCases) {
+    test(`Messages→Chat rejects ${label} without mutating history`, () => {
+      const original = structuredClone(input);
+      let caught: unknown;
+      try { translateAnthropicRequest(input, model); } catch (error) { caught = error; }
+      expect({ label, error: caught }).toMatchObject({
+        label,
+        error: {
+          code: "openselect_unsupported_content_block",
+          message: "Messages history contains content that cannot be converted to Chat without loss.",
+        },
+      });
+      expect(input).toEqual(original);
+    });
+  }
+
+  test("DeepSeek 既有无签名 thinking 约定仍映射 reasoning_content", () => {
+    const input = { messages: [{ role: "assistant", content: [
+      { type: "thinking", thinking: "reason", signature: "" },
+      { type: "text", text: "answer" },
+    ] }] };
+    const original = structuredClone(input);
+    expect((translateAnthropicRequest(input, "deepseek-test").body as AnyRec).messages).toEqual([
+      { role: "assistant", reasoning_content: "reason", content: "answer" },
+    ]);
+    expect(input).toEqual(original);
+  });
+
+  test("S2b Chat compatibility check shares conversion rules and never mutates input", async () => {
+    const module = await import("../src/translate") as unknown as {
+      canTranslateAnthropicToChat?: (input: Record<string, unknown>, model: string) => boolean;
+    };
+    const check = module.canTranslateAnthropicToChat;
+    expect(typeof check).toBe("function");
+    if (!check) return;
+    for (const [, input, model] of unsupportedHistoryCases) {
+      const original = structuredClone(input);
+      expect(check(input, model)).toBe(false);
+      expect(input).toEqual(original);
+    }
+    const compatible = { messages: [
+      { role: "assistant", content: [{ type: "thinking", thinking: "reason", signature: "" }, { type: "text", text: "answer" }] },
+      { role: "user", content: "continue" },
+    ] };
+    const original = structuredClone(compatible);
+    expect(check(compatible, "deepseek-test")).toBe(true);
+    expect(compatible).toEqual(original);
+    expect(() => check({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "x", name: "F", input: 1n }] }] }, "m")).toThrow(TypeError);
   });
 
   test("缺 input_schema / 服务端工具被丢弃", () => {

@@ -1,3 +1,4 @@
+import { expiringWindowUrgency } from "./token_optimizer";
 import type { Account, AccountState, AccountUsage, PolicyConfig } from "./types";
 
 export interface PolicyInput {
@@ -16,6 +17,10 @@ export interface PolicyInput {
   clientAccountId?: string | null;
   now: number;
   switchAt: number;
+  /** 新会话软水位（如 0.88）：非粘性新会话优先避开已高于软水位的账号，把余量留给已有缓存的老会话 */
+  softWatermark?: number | null;
+  /** 是否开启临期窗口收割机（<24h 即将重置且剩余充裕的包月账号优先消耗） */
+  expiringHarvester?: boolean;
 }
 
 export interface PolicyDecision {
@@ -124,9 +129,22 @@ export function pickAccount(input: PolicyInput): PolicyDecision | null {
   }
 
   if (eligible.length > 0) {
+    const sw = input.softWatermark != null && Number.isFinite(input.softWatermark) ? input.softWatermark : null;
     const best = [...eligible].sort((a, b) => {
-      const pa = accountPressure(input.usages.get(a.id));
-      const pb = accountPressure(input.usages.get(b.id));
+      const ua = input.usages.get(a.id);
+      const ub = input.usages.get(b.id);
+      const pa = accountPressure(ua);
+      const pb = accountPressure(ub);
+      if (sw != null) {
+        const overA = pa >= sw ? 1 : 0;
+        const overB = pb >= sw ? 1 : 0;
+        if (overA !== overB) return overA - overB;
+      }
+      const effPa =
+        input.expiringHarvester && (sw == null || pa < sw) ? pa - expiringWindowUrgency(ua, input.now).bonus : pa;
+      const effPb =
+        input.expiringHarvester && (sw == null || pb < sw) ? pb - expiringWindowUrgency(ub, input.now).bonus : pb;
+      if (effPa !== effPb) return effPa - effPb;
       if (pa !== pb) return pa - pb;
       return lastUsed(input.states, a.id) - lastUsed(input.states, b.id);
     })[0]!;

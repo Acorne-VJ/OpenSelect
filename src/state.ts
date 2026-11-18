@@ -26,6 +26,33 @@ export class Runtime {
   states = new Map<string, AccountState>();
   usages = new Map<string, AccountUsage>();
   sessions = new Map<string, SessionBinding>();
+  private customSessions = new Map<string, { candidateId: string; accountId: string; updatedAt: number }>();
+  private customRouteGenerations = new Map<string, number>();
+
+  customRouteGeneration(key: string): number {
+    return this.customRouteGenerations.get(key) ?? 0;
+  }
+
+  clearCustomRouteBinding(key: string): boolean {
+    this.customRouteGenerations.set(key, this.customRouteGeneration(key) + 1);
+    return this.customSessions.delete(key);
+  }
+
+  getCustomRouteBinding(key: string): { candidateId: string; accountId: string } | undefined {
+    const binding = this.customSessions.get(key);
+    if (!binding || Date.now() - binding.updatedAt > this.config.policy.sessionTtlSec * 1000) return undefined;
+    return { candidateId: binding.candidateId, accountId: binding.accountId };
+  }
+
+  bindCustomRoute(
+    key: string,
+    candidateId: string,
+    accountId: string,
+    generation = this.customRouteGeneration(key),
+  ): void {
+    if (generation !== this.customRouteGeneration(key)) return;
+    this.customSessions.set(key, { candidateId, accountId, updatedAt: Date.now() });
+  }
   /** last account chosen by policy (for dashboard / auto-activate) */
   preferredAccountId: string | null = null;
   /** 手动指定的账号（面板「设为首选」）：新流量优先走它 */
@@ -39,11 +66,14 @@ export class Runtime {
     this.config = config;
     this.catalog = catalog;
     for (const s of allStates()) this.states.set(s.accountId, s);
-    for (const s of recentSessions(500)) this.sessions.set(s.sessionId, { accountId: s.accountId, updatedAt: s.updatedAt });
+    for (const s of recentSessions(500))
+      this.sessions.set(s.sessionId, { accountId: s.accountId, updatedAt: s.updatedAt });
     this.forcedAccountId = config.policy.forcedAccountId ?? null;
     // restore last-known usage so the restart window cannot pick an account that was already at threshold
     const now = Date.now();
     for (const acct of config.accounts) {
+      // OpenDesign's old snapshots were synthetic zero windows, not provider usage.
+      if (acct.integration === "opendesign") continue;
       const u = latestUsage(acct.id);
       if (u && now - u.ts <= USAGE_SEED_MAX_AGE_MS) {
         this.usages.set(u.accountId, u);
@@ -105,7 +135,11 @@ export class Runtime {
    * 在 responses 端点上会 404），不区分作用域会把 chat 的可用性误伤掉。
    */
   denyModel(accountId: string, model: string, status: number, body: string, ttlMs: number, scope = ""): void {
-    this.modelDeny.set(`${accountId}:${model}:${scope}`, { until: Date.now() + ttlMs, status, body: body.slice(0, 2000) });
+    this.modelDeny.set(`${accountId}:${model}:${scope}`, {
+      until: Date.now() + ttlMs,
+      status,
+      body: body.slice(0, 2000),
+    });
   }
 
   modelDenied(accountId: string, model: string, scope = ""): { status: number; body: string } | null {
@@ -175,7 +209,13 @@ export class Runtime {
     upsertSession(sessionId, accountId, now);
   }
 
-  logSwitch(from: string | null, to: string | null, reason: string, detail: string | null, sessionId: string | null = null): void {
+  logSwitch(
+    from: string | null,
+    to: string | null,
+    reason: string,
+    detail: string | null,
+    sessionId: string | null = null,
+  ): void {
     dbLogSwitch({ ts: Date.now(), sessionId, fromAccount: from, toAccount: to, reason, detail });
   }
 }

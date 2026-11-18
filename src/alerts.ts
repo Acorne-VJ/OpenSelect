@@ -27,12 +27,16 @@ export type NotifyFn = (title: string, message: string) => void;
  * 用 Bun.spawn 异步启动、不等待 → 避免阻塞代理/轮询的事件循环。
  */
 export const notifyDesktop: NotifyFn = (title, message) => {
+  if (process.env.OPENSELECT_DISABLE_DESKTOP_NOTIFY === "1" || process.env.NODE_ENV === "test") return;
   try {
-    Bun.spawn(["osascript", "-e", `display notification ${JSON.stringify(message)} with title ${JSON.stringify(title)}`], {
-      stdout: "ignore",
-      stderr: "ignore",
-      stdin: "ignore",
-    });
+    Bun.spawn(
+      ["osascript", "-e", `display notification ${JSON.stringify(message)} with title ${JSON.stringify(title)}`],
+      {
+        stdout: "ignore",
+        stderr: "ignore",
+        stdin: "ignore",
+      },
+    );
   } catch {
     /* 忽略：通知失败不影响判定与台账 */
   }
@@ -272,7 +276,10 @@ export function checkUsageAlerts(
             if (!r.ok || r.err) {
               try {
                 ensureDir(dirname(logPath));
-                appendFileSync(logPath, `${new Date().toISOString()} email-${r.ok ? "partial" : "failed"}: ${r.err ?? ""}\n`);
+                appendFileSync(
+                  logPath,
+                  `${new Date().toISOString()} email-${r.ok ? "partial" : "failed"}: ${r.err ?? ""}\n`,
+                );
               } catch {
                 /* ignore */
               }

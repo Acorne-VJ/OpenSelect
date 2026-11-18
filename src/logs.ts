@@ -8,7 +8,8 @@ import { UI_CSS, navHtml, type NavKey } from "./ui";
  * 避免账号/请求一多就把主面板撑爆。
  */
 
-const CSS = `
+const CSS =
+  `
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   body { margin: 0; background: #0d1117; color: #e6edf3; font: 14px/1.5 -apple-system, "PingFang SC", "Segoe UI", sans-serif; }
@@ -106,10 +107,6 @@ ${PAGE_LOCALE}
 }
 
 const REQUESTS_BODY = `
-  <details class="card" open><summary id="traceTitle">完整请求追踪</summary>
-    <p id="traceSummary" class="muted"></p><div class="tablewrap"><table><thead id="traceHead"></thead><tbody id="traceRows"></tbody></table></div>
-    <pre id="traceDetails" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
-  </details>
   <div class="filterbar card">
     <label>范围 <select id="range"><option value="24h" selected>最近 24h</option><option value="today">今天</option><option value="7d">最近 7 天</option><option value="30d">最近 30 天</option><option value="all">全部</option></select></label>
     <label>接入 <select id="client"><option value="">全部</option></select></label>
@@ -121,6 +118,10 @@ const REQUESTS_BODY = `
     <button id="refresh" class="btn">刷新</button>
   </div>
   <div class="summary" id="summary"></div>
+  <details class="card" style="margin-bottom:16px"><summary id="traceTitle" style="cursor:pointer;font-weight:600;color:#9ecbff">完整请求追踪</summary>
+    <p id="traceSummary" class="muted"></p><div class="tablewrap"><table><thead id="traceHead"></thead><tbody id="traceRows"></tbody></table></div>
+    <pre id="traceDetails" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+  </details>
   <div class="tablewrap card" style="padding:0">
     <table>
       <thead><tr><th>时间</th><th>接入</th><th>模型</th><th>账号</th><th>状态</th><th>尝试</th><th>耗时</th><th>路径</th><th></th></tr></thead>
@@ -132,15 +133,23 @@ const REQUESTS_BODY = `
 `;
 
 const REQUESTS_JS = `
+function usageText(u){
+  if(!u) return osT('用量未记录','Usage not recorded');
+  if(u.completeness==='ambiguous') return osT('用量归属不明确：存在多条成功记录，未合计','Usage attribution ambiguous: multiple successful records; not summed');
+  var n=function(v){return v==null?osT('未记录','not recorded'):String(v);};
+  var state=u.completeness==='in_progress'?osT('请求进行中','request in progress'):u.completeness==='interrupted'?osT('请求中断或失败','request interrupted or failed'):osT('完整性未知','completeness unknown');
+  var provenance=u.provenance==='estimated'?osT('估算','estimated'):osT('来源未知','provenance unknown');
+  return osT('输入 ','Input ')+n(u.inputTokens)+osT(' · 输出 ',' · Output ')+n(u.outputTokens)+osT(' · 缓存读取 ',' · Cache read ')+n(u.cacheReadTokens)+osT(' · 缓存写入 ',' · Cache write ')+n(u.cacheWriteTokens)+osT(' · 总计 ',' · Total ')+n(u.totalTokens)+' · '+state+' · '+provenance+osT('；记录值可能含默认值，0 不一定为实报','; recorded values may include defaults, zero is not necessarily reported');
+}
 function loadTraces(){
   document.getElementById('traceTitle').textContent=osT('完整请求追踪 · 最近30条','End-to-end request traces · latest 30');
-  document.getElementById('traceHead').innerHTML='<tr>'+[osT('请求 ID','Request ID'),osT('状态','State'),osT('尝试','Attempts'),osT('总耗时','Total time'),osT('最终线路 / 模型','Final route / model')].map(function(t){return '<th>'+esc(t)+'</th>';}).join('')+'</tr>';
+  document.getElementById('traceHead').innerHTML='<tr>'+[osT('请求 ID','Request ID'),osT('逻辑模型 / 版本','Logical model / version'),osT('状态','State'),osT('尝试','Attempts'),osT('总耗时','Total time'),osT('最终线路 / 模型','Final route / model')].map(function(t){return '<th>'+esc(t)+'</th>';}).join('')+'</tr>';
   fetch('/api/traces').then(function(r){return r.json();}).then(function(d){
     document.getElementById('traceSummary').textContent=osT('最近24小时：逻辑请求 ','Last 24 hours: logical requests ')+num(d.totals.logical_requests)+osT(' · 实际上游尝试 ',' · upstream attempts ')+num(d.totals.upstream_attempts)+osT('。下方旧流水是处理链记录，不能当作去重请求数。响应头 x-openselect-request-id 可定位同一请求。',' . The legacy log below contains handler records, not deduplicated requests. Use x-openselect-request-id to locate a request.');
-    document.getElementById('traceRows').innerHTML=d.traces.map(function(t){return '<tr><td><button class="btn mono" data-trace="'+esc(t.id)+'">'+esc(t.id)+'</button></td><td>'+esc(t.state)+' '+esc(t.status||'')+'</td><td>'+num(t.attempts||0)+' attempts</td><td>'+(t.duration_ms==null?'—':(t.duration_ms/1000).toFixed(3)+'s')+'</td><td>'+esc(t.final_provider||'—')+' / '+esc(t.final_model||'—')+'</td></tr>';}).join('');
+    document.getElementById('traceRows').innerHTML=d.traces.map(function(t){return '<tr><td><button class="btn mono" style="max-width:130px;overflow:hidden;text-overflow:ellipsis" title="'+esc(t.id)+'" data-trace="'+esc(t.id)+'">'+esc(t.id)+'</button></td><td>'+esc(t.route_id||'coding-auto / 直连')+(t.route_version!=null?' · v'+esc(t.route_version):'')+'</td><td>'+esc(t.state)+' '+esc(t.status||'')+'</td><td>'+num(t.attempts||0)+osT(' 次',' attempts')+'</td><td>'+(t.duration_ms==null?'—':(t.duration_ms/1000).toFixed(2)+'s')+'</td><td>'+esc(t.final_provider||'—')+' / '+esc(t.final_model||'—')+'</td></tr>';}).join('');
   }).catch(function(e){document.getElementById('traceSummary').textContent=e.message;});
 }
-document.getElementById('traceRows').addEventListener('click',function(e){var button=e.target.closest('[data-trace]');if(!button)return;fetch('/api/traces?id='+encodeURIComponent(button.dataset.trace)).then(function(r){return r.json();}).then(function(d){document.getElementById('traceDetails').textContent=JSON.stringify(d,null,2);});});
+document.getElementById('traceRows').addEventListener('click',function(e){var button=e.target.closest('[data-trace]');if(!button)return;fetch('/api/traces?id='+encodeURIComponent(button.dataset.trace)).then(function(r){return r.json();}).then(function(d){document.getElementById('traceDetails').textContent=usageText(d.usage)+'\\n\\n'+JSON.stringify(d,null,2);});});
 loadTraces();
 var meta={accounts:[],clients:[]};
 var curOffset=0, curLimit=100, curTotal=0;
@@ -204,6 +213,7 @@ function load(offset){
         +'<span>'+osT('家族 ','Protocol ')+esc(x.family||"-")+'</span>'
         +'<span>'+osT('实际服务模型 ','Served model ')+esc(x.servedModel||x.model||"-")+'</span>'
         +'<span>'+osT('错误 ','Error ')+esc(x.error||"-")+'</span>'
+        +'<span>'+esc(usageText({inputTokens:x.inputTokens,outputTokens:x.outputTokens,cacheReadTokens:x.cacheReadTokens,cacheWriteTokens:x.cacheWriteTokens,totalTokens:x.totalTokens,provenance:x.tokenEstimated===true?'estimated':'unknown',completeness:'unknown'}))+'</span>'
         +'</div></td></tr>';
     }).join("") || '<tr><td colspan="9" class="muted">'+osT('没有匹配的请求','No matching requests')+'</td></tr>';
     pageButtons(curTotal,curOffset,curLimit);
@@ -263,12 +273,42 @@ function params(offset){
     offset: offset
   });
 }
+function humanSwitchReason(r){
+  var s=String(r||"");
+  if(s==="402") return osT("套餐/余额耗尽 (402)","Quota/balance exhausted (402)");
+  if(s.indexOf("429")===0) return osT("触发限流 ("+s+")","Rate limited ("+s+")");
+  if(s==="403") return osT("模型权限受限 (403)","Model forbidden (403)");
+  if(s.indexOf("invalid")===0) return osT("密钥失效 ("+s+")","Invalid key ("+s+")");
+  if(s==="network-error") return osT("网络抖动重试","Network retry");
+  if(s.indexOf("policy:")===0) return osT("策略优选 ("+s.slice(7)+")","Policy ("+s.slice(7)+")");
+  return s||"-";
+}
+function humanSwitchDetail(raw){
+  if(!raw) return "-";
+  var s=String(raw).trim();
+  if(s.charAt(0)==="{"){
+    try{
+      var j=JSON.parse(s);
+      var msg=(j&&j.error&&j.error.message)||j.message||"";
+      if(msg) s=String(msg);
+    }catch(e){
+      var m=/"message"\\s*:\\s*"([^"]+)/.exec(s);
+      if(m && m[1]) s=m[1];
+    }
+  }
+  if(/insufficient_balance|quota is exhausted/i.test(s)){
+    var rm=/resets? at (\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:?\\d{2}))/i.exec(s);
+    var rText=rm?("（"+fmtT(Date.parse(rm[1]))+" 重置）"):"";
+    return osT("套餐额度已用尽"+rText+"，自动无感切走","Plan quota exhausted"+rText+"; failed over");
+  }
+  return s;
+}
 function load(offset){
   curOffset=offset||0;
   fetch("/api/switches?"+params(curOffset)).then(function(r){return r.json();}).then(function(d){
     curTotal=d.total||0;
     var s=d.summary||{total:0,reasons:[]};
-    var top=(s.reasons||[]).slice(0,3).map(function(x){return esc(x.reason)+' '+x.count;}).join(' · ')||osT('无','None');
+    var top=(s.reasons||[]).slice(0,3).map(function(x){return esc(humanSwitchReason(x.reason))+' × '+x.count;}).join(' · ')||osT('无','None');
     var kind=document.getElementById("kind").value;
     var totalLabel=kind==="rebind"?osT("会话重绑次数","Session rebinds"):(kind==="all"?osT("切换记录数","Switches"):osT("故障切换次数","Failovers"));
     document.getElementById("hdr").textContent=osT("范围 ","Range: ")+document.getElementById("range").value+osT(" · 共 "," · Total: ")+num(d.total)+osT(" 条","");
@@ -278,13 +318,14 @@ function load(offset){
       '<div class="card"><div class="lbl">原因种类</div><div class="big">'+num((s.reasons||[]).length)+'</div></div>';
     var acc=labels();
     document.getElementById("rows").innerHTML=(d.rows||[]).map(function(x){
-      var cls=String(x.reason||"").indexOf("429")===0?"warn":(String(x.reason||"").indexOf("invalid")===0?"bad":"ok");
+      var rStr=String(x.reason||"");
+      var cls=(rStr.indexOf("429")===0||rStr==="402")?"warn":(rStr.indexOf("invalid")===0?"bad":"ok");
       return '<tr><td class="mono">'+fmtT(x.ts)+'</td>'
         +'<td class="mono muted">'+esc(x.sessionId?x.sessionId.slice(-12):"-")+'</td>'
-        +'<td>'+esc(acc[x.fromAccount]||x.fromAccount||"-")+'</td>'
-        +'<td>'+esc(acc[x.toAccount]||x.toAccount||"-")+'</td>'
-        +'<td><span class="pill '+cls+'">'+esc(x.reason||"-")+'</span></td>'
-        +'<td class="muted" title="'+esc(x.detail||"")+'">'+esc(x.detail||"-")+'</td></tr>';
+        +'<td><b>'+esc(acc[x.fromAccount]||x.fromAccount||"-")+'</b></td>'
+        +'<td class="ok">→ <b>'+esc(acc[x.toAccount]||x.toAccount||"-")+'</b></td>'
+        +'<td><span class="pill '+cls+'">'+esc(humanSwitchReason(x.reason))+'</span></td>'
+        +'<td class="muted" title="'+esc(x.detail||"")+'">'+esc(humanSwitchDetail(x.detail))+'</td></tr>';
     }).join("") || '<tr><td colspan="6" class="muted">'+osT('没有匹配的切换记录','No matching switches')+'</td></tr>';
     pageButtons(curTotal,curOffset,curLimit);
   }).catch(function(e){ document.getElementById("rows").innerHTML='<tr><td colspan="6" class="bad">'+osT("加载失败：","Load failed: ")+esc(e.message)+'</td></tr>'; });

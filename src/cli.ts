@@ -4,9 +4,9 @@ import { backupPassphrase, ensureBackupKeychain } from "./backup_keychain";
 import { recordBackupRun } from "./backup_status";
 import { verifyEncryptedBackupRoundTrip } from "./backup";
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
-import { MODELS_PATH, isFreeFirstEligible, loadCatalog, resetCatalogCache } from "./catalog";
+import { MODELS_PATH, isFreeFirstEligible, loadLocalCatalog, loadCatalog, resetCatalogCache } from "./catalog";
 import {
   BACKUP_KEEP_DEFAULT,
   createBackup,
@@ -34,6 +34,7 @@ import {
   addAccount,
   defaultConfig,
   loadConfig,
+  mutateConfig,
   saveConfig,
 } from "./config";
 import {
@@ -47,6 +48,7 @@ import {
   setState,
 } from "./db";
 import { startDashboard } from "./dashboard";
+import { loginManual, loginWithBrowser, readCodexAuth } from "./chatgpt_auth";
 import { generateSigningKey, hasTrustAnchor, PRIVATE_KEY_PATH, publicKeyFingerprint } from "./keys";
 import { activateCredential, connectKey, listCredentials, opencodeVersion } from "./opencode";
 import { accountPressure, isRateLimited } from "./policy";
@@ -104,6 +106,11 @@ function pad(s: string, n: number): string {
   return s + " ".repeat(Math.max(1, n - w));
 }
 
+function accountUsageForDisplay(a: Account): ReturnType<typeof latestUsage> {
+  // Older OpenDesign snapshots are synthetic placeholders, not provider usage.
+  return a.integration === "opendesign" ? null : latestUsage(a.id);
+}
+
 function accountStatusLine(a: Account, u: ReturnType<typeof latestUsage>, switchAt: number): string {
   if (!a.enabled) return "已禁用";
   if (getState(a.id)?.invalid) return "已失效";
@@ -128,7 +135,10 @@ async function cmdInit(): Promise<void> {
   ensureDir(OPENSELECT_DIR);
   ensureDir(BACKUP_DIR);
   ensureDir(LOG_DIR);
-  if (!existsSync(CONFIG_PATH)) await saveConfig(defaultConfig());
+  if (!existsSync(CONFIG_PATH))
+    await mutateConfig((raw) => {
+      if (!existsSync(CONFIG_PATH)) Object.assign(raw, defaultConfig());
+    });
   console.log(`✓ 已初始化 ${OPENSELECT_DIR}`);
   console.log(`  配置:   ${CONFIG_PATH}`);
   console.log(`  数据库: ${DB_PATH}`);
@@ -136,6 +146,66 @@ async function cmdInit(): Promise<void> {
   console.log(`    opensel add --key oc_sk_... --label go-01`);
   console.log(`    opensel serve            # 代理 :8788 + 面板 :8789`);
   console.log(`    opensel wire             # 把 opencode 的 opencode-go 流量接入代理`);
+}
+
+/** opensel login chatgpt [--manual] [--import] [--label L]：用 ChatGPT 账号登录（Plus/Pro 订阅额度）。 */
+async function cmdLogin(pos: string[], flags: Flags): Promise<void> {
+  if (pos[1] !== "chatgpt") {
+    console.error("用法: opensel login chatgpt [--manual] [--import] [--label L]");
+    process.exit(1);
+  }
+  let oauth: Awaited<ReturnType<typeof readCodexAuth>>;
+  if (flags.import) {
+    oauth = await readCodexAuth();
+    if (!oauth) throw new Error("没有找到 ~/.codex/auth.json 里的 ChatGPT 登录（先运行 codex login）");
+    console.log(
+      "⚠ 已从官方 codex 导入。两边共用一个 refresh_token，任一方刷新后另一方会失效；长期使用建议单独 login。",
+    );
+  } else if (flags.manual) {
+    oauth = await loginManual(async (url) => {
+      console.log("在浏览器打开下面的链接登录 ChatGPT：\n\n" + url + "\n");
+      console.log(
+        "登录后浏览器会跳到 http://localhost:1455/auth/callback?...（页面打不开也没关系），把地址栏完整 URL 粘贴到这里：",
+      );
+      return prompt("> ") ?? "";
+    });
+  } else {
+    oauth = await loginWithBrowser((url) => {
+      console.log("正在打开浏览器登录 ChatGPT；没自动打开就手动访问：\n\n" + url + "\n");
+      spawnSync("open", [url]);
+    });
+  }
+  if (!oauth.accountId) throw new Error("登录成功但 id_token 里没有 chatgpt_account_id");
+  const cfg = await loadConfig();
+  // 套餐来自 id_token 的 chatgpt_plan_type；只认 plus/pro，其他（team、enterprise 等）不设，避免算错月费
+  const plan = oauth.planType === "plus" || oauth.planType === "pro" ? `chatgpt-${oauth.planType}` : undefined;
+  let account = cfg.accounts.find((a) => a.integration === "chatgpt" && a.oauth?.accountId === oauth.accountId);
+  if (account) {
+    account.oauth = oauth;
+    account.key = oauth.accessToken;
+    account.enabled = true;
+    if (plan) account.plan = plan;
+    else delete account.plan; // 套餐变化为未知类型时，不沿用旧月费
+  } else {
+    const label =
+      typeof flags.label === "string"
+        ? flags.label
+        : `chatgpt-${(oauth.email ?? "").split("@")[0] || cfg.accounts.length + 1}`;
+    ({ account } = await addAccount(cfg, { key: oauth.accessToken, label, integration: "chatgpt" }));
+    account.oauth = oauth;
+    if (plan) account.plan = plan;
+    delete account.defaultEffort; // 各模型支持的推理强度不同，默认 high
+  }
+  await saveConfig(cfg);
+  setState({ accountId: account.id, invalid: false, cooldownUntil: 0, lastError: null });
+  console.log(`✓ ChatGPT 已登录：${account.id}（套餐 ${oauth.planType ?? "未知"}）`);
+  const r = await fetchAccountUsage(cfg.upstream.base, account);
+  if (r.ok) console.log(`  额度: 5 小时 ${fmtPct(r.usage.rolling.percent)} · 每周 ${fmtPct(r.usage.weekly.percent)}`);
+  else console.log(`  ⚠ 额度查询失败: ${r.error}`);
+  const m = await fetchAccountModels(cfg.upstream.base, account);
+  if (m.ok) console.log(`  可用模型: ${m.ids.join(", ")}`);
+  else console.log(`  ⚠ ${m.error}`);
+  console.log("  用法: 客户端走 OpenSelect 的 /v1/responses，模型名写 chatgpt/<模型>；正在运行的服务需重启后生效。");
 }
 
 async function cmdAdd(flags: Flags): Promise<void> {
@@ -252,7 +322,7 @@ async function cmdAccounts(flags: Flags): Promise<void> {
           integration: a.integration,
           key: maskKey(a.key),
           enabled: a.enabled,
-          usage: latestUsage(a.id),
+          usage: accountUsageForDisplay(a),
         })),
         null,
         2,
@@ -260,9 +330,17 @@ async function cmdAccounts(flags: Flags): Promise<void> {
     );
     return;
   }
-  console.log(pad("账号", 16) + pad("Key", 20) + pad("状态", 10) + pad("rolling", 12) + pad("weekly", 12) + pad("monthly", 12) + "最后重置");
+  console.log(
+    pad("账号", 16) +
+      pad("Key", 20) +
+      pad("状态", 10) +
+      pad("rolling", 12) +
+      pad("weekly", 12) +
+      pad("monthly", 12) +
+      "最后重置",
+  );
   for (const a of cfg.accounts) {
-    const u = latestUsage(a.id);
+    const u = accountUsageForDisplay(a);
     console.log(
       pad(a.label, 16) +
         pad(maskKey(a.key), 20) +
@@ -295,7 +373,9 @@ async function cmdUsage(flags: Flags): Promise<void> {
             pad(fmtPct(u.rolling.percent), 12) +
             pad(fmtPct(u.weekly.percent), 12) +
             pad(fmtPct(u.monthly.percent), 12) +
-            (limited ? `限流中(${limited === u.rolling ? "rolling" : limited === u.weekly ? "weekly" : "monthly"})` : "正常"),
+            (limited
+              ? `限流中(${limited === u.rolling ? "rolling" : limited === u.weekly ? "weekly" : "monthly"})`
+              : "正常"),
         );
       } else {
         console.log(pad(a.label, 16) + `!! ${r.error}`);
@@ -321,7 +401,7 @@ async function cmdStatus(flags: Flags): Promise<void> {
       JSON.stringify(
         {
           config: CONFIG_PATH,
-          accounts: cfg.accounts.map((a) => ({ ...a, key: maskKey(a.key), usage: latestUsage(a.id) })),
+          accounts: cfg.accounts.map((a) => ({ ...a, key: maskKey(a.key), usage: accountUsageForDisplay(a) })),
           proxy: { port: cfg.proxy.port, running: proxyUp },
           dashboard: { port: cfg.dashboard.port, running: dashUp },
           wire: ws,
@@ -347,7 +427,9 @@ async function cmdStatus(flags: Flags): Promise<void> {
   const ffMode = cfg.policy.freeFirstMode ?? "first";
   const ffModeText = ffMode === "off" ? "关闭" : ffMode === "fallback" ? "兜底（付费不可用时才用）" : "优先";
   console.log(`  免费优先 ${ffModeText} · 候选 ${(cfg.policy.freeFirst ?? []).join(", ") || "（未选）"}`);
-  const forced = cfg.policy.forcedAccountId ? cfg.accounts.find((a) => a.id === cfg.policy.forcedAccountId)?.label ?? cfg.policy.forcedAccountId : null;
+  const forced = cfg.policy.forcedAccountId
+    ? (cfg.accounts.find((a) => a.id === cfg.policy.forcedAccountId)?.label ?? cfg.policy.forcedAccountId)
+    : null;
   console.log(`  手动指定 ${forced ?? "未设置（按自然策略选号）"}`);
   const pins = cfg.policy.clientAccounts ?? {};
   const pinLines = CLIENT_KINDS.filter((k) => pins[k]).map(
@@ -362,14 +444,20 @@ async function cmdStatus(flags: Flags): Promise<void> {
     .map(([w, list]) => `${w} ${(list ?? []).map((n) => `${(n * 100).toFixed(0)}%`).join("/")}`)
     .join(" · ");
   if (winTxt) console.log(`  分窗口阈值 ${winTxt}`);
-  if (cfg.policy.alertQuiet) console.log(`  静默时段 ${cfg.policy.alertQuiet.from} → ${cfg.policy.alertQuiet.to}（只记台账，不发通知）`);
-  if (cfg.policy.alertEmail) console.log(`  邮件告警 ${cfg.policy.alertEmail.to.join(", ")}（${cfg.policy.alertEmail.host}:${cfg.policy.alertEmail.port}）`);
+  if (cfg.policy.alertQuiet)
+    console.log(`  静默时段 ${cfg.policy.alertQuiet.from} → ${cfg.policy.alertQuiet.to}（只记台账，不发通知）`);
+  if (cfg.policy.alertEmail)
+    console.log(
+      `  邮件告警 ${cfg.policy.alertEmail.to.join(", ")}（${cfg.policy.alertEmail.host}:${cfg.policy.alertEmail.port}）`,
+    );
   const fp = publicKeyFingerprint();
   console.log(`  备份签名 ${fp ? `已配置（信任锚指纹 ${fp}）` : "未配置（opensel keygen 生成密钥对，备份加 --sign）"}`);
   console.log("");
-  console.log(pad("账号", 16) + pad("状态", 12) + pad("rolling", 12) + pad("weekly", 12) + pad("monthly", 12) + "最近使用");
+  console.log(
+    pad("账号", 16) + pad("状态", 12) + pad("rolling", 12) + pad("weekly", 12) + pad("monthly", 12) + "最近使用",
+  );
   for (const a of cfg.accounts) {
-    const u = latestUsage(a.id);
+    const u = accountUsageForDisplay(a);
     console.log(
       pad(a.label, 16) +
         pad(accountStatusLine(a, u, cfg.policy.switchAt), 12) +
@@ -383,7 +471,9 @@ async function cmdStatus(flags: Flags): Promise<void> {
   if (sw.length > 0) {
     console.log("\n最近切换:");
     for (const s of sw) {
-      console.log(`  ${fmtLocal(s.ts)}  ${s.fromAccount ?? "-"} → ${s.toAccount ?? "-"}  ${s.reason}${s.detail ? `  ${s.detail}` : ""}`);
+      console.log(
+        `  ${fmtLocal(s.ts)}  ${s.fromAccount ?? "-"} → ${s.toAccount ?? "-"}  ${s.reason}${s.detail ? `  ${s.detail}` : ""}`,
+      );
     }
   }
 }
@@ -415,7 +505,7 @@ async function maybeSyncActive(rt: Runtime, force = false): Promise<void> {
 
 async function cmdServe(flags: Flags): Promise<void> {
   const cfg = await loadConfig();
-  const catalog = await loadCatalog();
+  const catalog = await loadLocalCatalog();
   if (cfg.accounts.length === 0) {
     console.error("没有账号，先 opensel add 或 opensel import");
     process.exit(1);
@@ -448,6 +538,8 @@ async function cmdServe(flags: Flags): Promise<void> {
   }
   console.log(`✓ 用量监控  每 ${cfg.monitor.pollSec}s 轮询 ${cfg.accounts.filter((a) => a.enabled).length} 个账号`);
 
+  // 监听建立后再发现远程模型；原位补充 Runtime 共享的目录。
+  void loadCatalog().catch(() => console.warn("⚠ 模型发现暂不可用，保留本地目录；后续请求可重试"));
   let stopped = false;
   stops.push(() => {
     stopped = true;
@@ -568,16 +660,16 @@ async function cmdDoctor(): Promise<void> {
   const dashUp = await checkHealth(cfg.dashboard.host, cfg.dashboard.port, "/healthz");
   console.log(dashUp ? `  ✓ 面板运行中` : `  · 面板未运行（可选）`);
   const ws = await wireStatus(cfg);
-  console.log(ws.wired ? `  ✓ 已接入 opencode（${ws.written}/${ws.total} 模型）` : `  ✗ 未接入 opencode（opensel wire）`);
+  console.log(
+    ws.wired ? `  ✓ 已接入 opencode（${ws.written}/${ws.total} 模型）` : `  ✗ 未接入 opencode（opensel wire）`,
+  );
   const creds = listCredentials();
   console.log(creds ? `  ✓ opencode 凭据服务正常（${creds.length} 条）` : `  ✗ opencode 凭据服务不可达`);
 
   // 功能链自检：免费优先 / 告警 / 备份 / 签名
   const freeFirst = cfg.policy.freeFirst ?? [];
   console.log(
-    freeFirst.length > 0
-      ? `  ✓ 免费优先已启用（${freeFirst.join(", ")}）`
-      : "  · 免费优先未启用（付费模型直接使用）",
+    freeFirst.length > 0 ? `  ✓ 免费优先已启用（${freeFirst.join(", ")}）` : "  · 免费优先未启用（付费模型直接使用）",
   );
   const alertAt = cfg.policy.alertAt ?? [];
   console.log(
@@ -585,9 +677,12 @@ async function cmdDoctor(): Promise<void> {
       ? `  ✓ 用量告警已启用（${alertAt.map((n) => `${(n * 100).toFixed(0)}%`).join(", ")}）`
       : "  · 用量告警未启用",
   );
-  if (cfg.policy.alertQuiet) console.log(`  ✓ 告警静默时段 ${cfg.policy.alertQuiet.from} → ${cfg.policy.alertQuiet.to}`);
+  if (cfg.policy.alertQuiet)
+    console.log(`  ✓ 告警静默时段 ${cfg.policy.alertQuiet.from} → ${cfg.policy.alertQuiet.to}`);
   if (cfg.policy.alertEmail) {
-    console.log(`  ✓ 邮件告警已配置（${cfg.policy.alertEmail.to.join(", ")} ← ${cfg.policy.alertEmail.host}:${cfg.policy.alertEmail.port}）`);
+    console.log(
+      `  ✓ 邮件告警已配置（${cfg.policy.alertEmail.to.join(", ")} ← ${cfg.policy.alertEmail.host}:${cfg.policy.alertEmail.port}）`,
+    );
   }
   const fp = publicKeyFingerprint();
   console.log(fp ? `  ✓ 备份签名信任锚已配置（指纹 ${fp}）` : "  · 备份签名未配置信任锚（opensel keygen）");
@@ -622,10 +717,12 @@ async function cmdDoctor(): Promise<void> {
   }
 }
 
-
 async function cmdInstall(): Promise<void> {
   ensureDir(join(HOME, "Library", "LaunchAgents"));
   ensureDir(LOG_DIR);
+  // chatgpt.com 在部分网络下需代理；launchd 不继承终端环境，把当前终端的代理固化进服务（只用于 ChatGPT 请求）
+  const chatGptProxyEnv =
+    process.env.OPENSELECT_CHATGPT_PROXY || process.env.HTTPS_PROXY || process.env.https_proxy || "";
   const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -636,20 +733,31 @@ async function cmdInstall(): Promise<void> {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>EnvironmentVariables</key><dict>
-    <key>PATH</key><string>${process.env.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"}</string>
+    <key>PATH</key><string>${process.env.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"}</string>${
+      chatGptProxyEnv
+        ? `
+    <key>OPENSELECT_CHATGPT_PROXY</key><string>${xmlEscape(chatGptProxyEnv)}</string>`
+        : ""
+    }
   </dict>
   <key>StandardOutPath</key><string>${join(LOG_DIR, "agent.out.log")}</string>
   <key>StandardErrorPath</key><string>${join(LOG_DIR, "agent.err.log")}</string>
 </dict></plist>
 `;
+  const prevPlist = existsSync(LAUNCH_AGENT) ? readFileSync(LAUNCH_AGENT, "utf8") : "";
   await Bun.write(LAUNCH_AGENT, plist);
   const uid = process.getuid?.() ?? 501;
-  // 已在运行 → 只重启（kickstart），避免 bootout+bootstrap 的空窗与竞态
-  const already = spawnSync("launchctl", ["print", `gui/${uid}/com.openselect.agent`], { encoding: "utf8" }).status === 0;
-  if (already) {
+  // 已在运行且 plist 未变 → 只重启（kickstart），避免 bootout+bootstrap 的空窗与竞态；
+  // plist 变了必须重新装载，kickstart 不会重读 plist（新环境变量不生效）
+  const already =
+    spawnSync("launchctl", ["print", `gui/${uid}/com.openselect.agent`], { encoding: "utf8" }).status === 0;
+  if (already && prevPlist === plist) {
     const k = spawnSync("launchctl", ["kickstart", "-k", `gui/${uid}/com.openselect.agent`], { encoding: "utf8" });
     if (k.status === 0) console.log("✓ launchd 服务已重启（登录自启 + 崩溃自动重启）");
-    else console.log(`⚠ launchctl kickstart 失败: ${(k.stderr || k.stdout || "").trim()}\n  可手动执行: launchctl kickstart -k gui/${uid}/com.openselect.agent`);
+    else
+      console.log(
+        `⚠ launchctl kickstart 失败: ${(k.stderr || k.stdout || "").trim()}\n  可手动执行: launchctl kickstart -k gui/${uid}/com.openselect.agent`,
+      );
   } else {
     spawnSync("launchctl", ["bootout", `gui/${uid}/com.openselect.agent`], { encoding: "utf8" });
     const r = spawnSync("launchctl", ["bootstrap", `gui/${uid}`, LAUNCH_AGENT], { encoding: "utf8" });
@@ -673,14 +781,17 @@ async function cmdInstall(): Promise<void> {
   if (rawBackupRemote) {
     const bad = validateRemote(rawBackupRemote);
     if (bad) {
-      console.log(`⚠ 配置里的异地备份远端非法（${bad}）→ 定时备份只做本地备份；请用 opensel backup --remote <url> 修正`);
+      console.log(
+        `⚠ 配置里的异地备份远端非法（${bad}）→ 定时备份只做本地备份；请用 opensel backup --remote <url> 修正`,
+      );
     } else {
       backupRemote = rawBackupRemote;
     }
   }
   // plist 是 XML：远端必须转义（否则含 & 会让 plist 非法，含 < 可注入任意键）
   const backupPushArgs = scheduledBackupPushArgs(backupRemote, scheduledBackup?.encryptRemote === true)
-    .map((arg) => `<string>${xmlEscape(arg)}</string>`).join("");
+    .map((arg) => `<string>${xmlEscape(arg)}</string>`)
+    .join("");
   const backupPlist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -715,7 +826,9 @@ async function cmdInstall(): Promise<void> {
   if (rb.status !== 0) {
     const l = spawnSync("launchctl", ["load", "-w", LAUNCH_BACKUP_AGENT], { encoding: "utf8" });
     if (l.status !== 0) {
-      console.log(`⚠ 定时备份任务加载失败: ${(rb.stderr || rb.stdout || "").trim()}\n  可手动执行: launchctl load -w ${LAUNCH_BACKUP_AGENT}`);
+      console.log(
+        `⚠ 定时备份任务加载失败: ${(rb.stderr || rb.stdout || "").trim()}\n  可手动执行: launchctl load -w ${LAUNCH_BACKUP_AGENT}`,
+      );
     }
   }
   console.log(`✓ 定时备份任务已加载（每日 03:30，保留最新 14 份${backupRemote ? `，并推送到 ${backupRemote}` : ""}）`);
@@ -734,9 +847,7 @@ async function cmdUninstall(): Promise<void> {
       removed++;
     }
   }
-  console.log(
-    removed > 0 ? `✓ 已卸载 launchd 任务并删除 ${removed} 个 plist` : "未发现 launchd 任务",
-  );
+  console.log(removed > 0 ? `✓ 已卸载 launchd 任务并删除 ${removed} 个 plist` : "未发现 launchd 任务");
 }
 
 async function cmdLogs(flags: Flags): Promise<void> {
@@ -752,7 +863,9 @@ async function cmdLogs(flags: Flags): Promise<void> {
   console.log("\n最近切换:");
   const sw = recentSwitches(n);
   for (const s of sw) {
-    console.log(`  ${fmtLocal(s.ts)}  ${s.fromAccount ?? "-"} → ${s.toAccount ?? "-"}  ${s.reason}${s.detail ? `  ${s.detail}` : ""}`);
+    console.log(
+      `  ${fmtLocal(s.ts)}  ${s.fromAccount ?? "-"} → ${s.toAccount ?? "-"}  ${s.reason}${s.detail ? `  ${s.detail}` : ""}`,
+    );
   }
   if (sw.length === 0) console.log("  （无）");
 }
@@ -898,12 +1011,21 @@ async function cmdBackup(flags: Flags): Promise<void> {
       const cfg = await loadConfig();
       const verification = await createBackup({ sign: existsSync(PRIVATE_KEY_PATH) });
       const candidate = { ...cfg, backup: { ...cfg.backup, keychain: true, encryptRemote: true } };
-      if (!await verifyEncryptedBackupRoundTrip(verification.path,backupPassphrase(candidate))) throw new Error("Encrypted backup verification failed; configuration unchanged");
+      if (!(await verifyEncryptedBackupRoundTrip(verification.path, backupPassphrase(candidate))))
+        throw new Error("Encrypted backup verification failed; configuration unchanged");
       cfg.backup = candidate.backup;
       await saveConfig(cfg);
-      await recordBackupRun({ok:true,operation:"verify",encrypted:true,verified:true,file:basename(verification.path)});
+      await recordBackupRun({
+        ok: true,
+        operation: "verify",
+        encrypted: true,
+        verified: true,
+        file: basename(verification.path),
+      });
       console.log(`✓ 备份钥匙串${state.created ? "已创建" : "已保留"}；加密解密及归档校验通过。远端加密设置已启用。`);
-      console.log("  运行 opensel install 更新定时任务。口令只在 macOS 钥匙串中，请妥善保留该条目；旧远端归档不受影响。");
+      console.log(
+        "  运行 opensel install 更新定时任务。口令只在 macOS 钥匙串中，请妥善保留该条目；旧远端归档不受影响。",
+      );
       return;
     }
     if (isTrue(flags.verify)) {
@@ -911,10 +1033,11 @@ async function cmdBackup(flags: Flags): Promise<void> {
       if (!archive) throw new Error("No local backup to verify");
       const cfg = await loadConfig();
       const secret = backupPassphrase(cfg);
-      const ok = secret ? await verifyEncryptedBackupRoundTrip(archive,secret) : (await verifyBackup(archive)).ok;
-      await recordBackupRun({ok,operation:"verify",encrypted:!!secret,verified:ok,file:basename(archive)});
+      const ok = secret ? await verifyEncryptedBackupRoundTrip(archive, secret) : (await verifyBackup(archive)).ok;
+      await recordBackupRun({ ok, operation: "verify", encrypted: !!secret, verified: ok, file: basename(archive) });
       if (!ok) throw new Error("Backup verification failed");
-      console.log("✓ 隔离备份验证通过；未改写运行数据。"); return;
+      console.log("✓ 隔离备份验证通过；未改写运行数据。");
+      return;
     }
     if (isTrue(flags.list)) {
       const list = listBackups();
@@ -938,7 +1061,11 @@ async function cmdBackup(flags: Flags): Promise<void> {
         console.error("✗ --fetch 需要远端地址（git 仓库路径或 URL）");
         process.exit(1);
       }
-      const fr = await fetchBackupsFromRemote({ remote, passphrase: backupPassphrase(await loadConfig()), allowUnsigned: isTrue(flags["allow-unsigned"]) });
+      const fr = await fetchBackupsFromRemote({
+        remote,
+        passphrase: backupPassphrase(await loadConfig()),
+        allowUnsigned: isTrue(flags["allow-unsigned"]),
+      });
       if (!fr.ok) {
         console.error(`✗ 拉取失败: ${fr.error}`);
         process.exit(1);
@@ -984,10 +1111,14 @@ async function cmdBackup(flags: Flags): Promise<void> {
       const pushConfig = await loadConfig();
       const encrypt = isTrue(flags.encrypt) || pushConfig.backup?.encryptRemote === true;
       let passphrase = "";
-      try { passphrase = encrypt ? backupPassphrase(pushConfig) : ""; }
-      catch { await recordBackupRun({ok:false,operation:"push",encrypted:true,reason:"keychain-unavailable"}); throw new Error("Backup Keychain unavailable; upload refused"); }
+      try {
+        passphrase = encrypt ? backupPassphrase(pushConfig) : "";
+      } catch {
+        await recordBackupRun({ ok: false, operation: "push", encrypted: true, reason: "keychain-unavailable" });
+        throw new Error("Backup Keychain unavailable; upload refused");
+      }
       if (encrypt && !passphrase) {
-        await recordBackupRun({ok:false,operation:"push",encrypted:true,reason:"missing-passphrase"});
+        await recordBackupRun({ ok: false, operation: "push", encrypted: true, reason: "missing-passphrase" });
         console.error("✗ 加密推送需要环境变量 OPENSELECT_BACKUP_PASSPHRASE（不要写在命令行里）");
         process.exit(1);
       }
@@ -1003,7 +1134,7 @@ async function cmdBackup(flags: Flags): Promise<void> {
       if (!encrypt) {
         console.error("⚠ 明文推送：远端仓库里将存在**明文账号 Key**（建议 --encrypt，或确保远端为私有仓库）");
       }
-      await recordBackupRun({ok:false,operation:"push",encrypted:encrypt,reason:"running"});
+      await recordBackupRun({ ok: false, operation: "push", encrypted: encrypt, reason: "running" });
       console.log(encrypt ? "正在创建、加密并推送备份…" : "正在创建并推送备份…");
       // 签名：--sign 强制；--sign-if-possible 在私钥存在时签名（定时任务用它 → 异地归档必须可验签）
       const signIfPossible = isTrue(flags["sign-if-possible"]);
@@ -1012,18 +1143,19 @@ async function cmdBackup(flags: Flags): Promise<void> {
       const local = await createBackup({ sign });
       const pr = pushBackupToRemote({ archive: local.path, remote, encrypt, passphrase });
       if (!pr.ok) {
-        await recordBackupRun({ok:false,operation:"push",encrypted:encrypt,reason:"remote-push-failed"});
+        await recordBackupRun({ ok: false, operation: "push", encrypted: encrypt, reason: "remote-push-failed" });
         console.error(`✗ 推送失败: ${pr.error}`);
         process.exit(1);
       }
       console.log(`✓ 已推送到 ${pr.remote}（分支 ${pr.branch}，commit ${(pr.commit ?? "").slice(0, 8)}）`);
-      await recordBackupRun({ok:true,operation:"push",encrypted:encrypt,file:pr.file});
+      await recordBackupRun({ ok: true, operation: "push", encrypted: encrypt, file: pr.file });
       console.log(`  文件: ${pr.file}${pr.encrypted ? "（已加密）" : "（**明文，含账号 Key**）"}`);
       // 推送路径也要执行本地保留策略（否则每日推送会让本地归档无限增长）
       const keepPush = flags.keep !== undefined ? Number(flags.keep) : BACKUP_KEEP_DEFAULT;
       if (Number.isInteger(keepPush) && keepPush >= 0) {
         const removedPush = pruneBackups(keepPush);
-        if (removedPush.length > 0) console.log(`  保留策略: 保留最新 ${keepPush} 份，已清理 ${removedPush.length} 份旧归档`);
+        if (removedPush.length > 0)
+          console.log(`  保留策略: 保留最新 ${keepPush} 份，已清理 ${removedPush.length} 份旧归档`);
       }
       // 记住远端：定时备份任务会推送到同一个远端（异地备份生效）
       const cfgPush = await loadConfig();
@@ -1059,13 +1191,20 @@ async function cmdBackup(flags: Flags): Promise<void> {
         console.error("✗ --encrypt 只接受 true 或 false");
         process.exit(1);
       }
-      cfgRemote.backup = { ...(cfgRemote.backup ?? {}), remote: target,
-        encryptRemote: flags.encrypt === undefined ? cfgRemote.backup?.encryptRemote === true : isTrue(flags.encrypt) };
+      cfgRemote.backup = {
+        ...(cfgRemote.backup ?? {}),
+        remote: target,
+        encryptRemote: flags.encrypt === undefined ? cfgRemote.backup?.encryptRemote === true : isTrue(flags.encrypt),
+      };
       await saveConfig(cfgRemote);
       console.log(`✓ 已设置异地备份远端: ${target}`);
       if (cfgRemote.backup.encryptRemote) {
-        console.log("  定时远端备份已启用加密；请向 launchd 提供 OPENSELECT_BACKUP_PASSPHRASE。未提供时拒绝推送，不会回退明文。");
-        console.log('  先在当前 shell 安全设置口令环境变量，再运行 launchctl setenv OPENSELECT_BACKUP_PASSPHRASE "$OPENSELECT_BACKUP_PASSPHRASE"；重新登录后需重新设置。');
+        console.log(
+          "  定时远端备份已启用加密；请向 launchd 提供 OPENSELECT_BACKUP_PASSPHRASE。未提供时拒绝推送，不会回退明文。",
+        );
+        console.log(
+          '  先在当前 shell 安全设置口令环境变量，再运行 launchctl setenv OPENSELECT_BACKUP_PASSPHRASE "$OPENSELECT_BACKUP_PASSPHRASE"；重新登录后需重新设置。',
+        );
       } else {
         console.log("  ⚠ 定时备份推送明文归档（含账号 Key）；可添加 --encrypt 启用加密并重新执行 opensel install。");
       }
@@ -1129,10 +1268,10 @@ async function cmdRestore(pos: string[], flags: Flags): Promise<void> {
       process.exit(1);
     }
     const r = await restoreBackup(path, {
-    dryRun,
-    manageService: flags["no-service"] !== true,
-    allowUnsigned: isTrue(flags["allow-unsigned"]),
-  });
+      dryRun,
+      manageService: flags["no-service"] !== true,
+      allowUnsigned: isTrue(flags["allow-unsigned"]),
+    });
     if (dryRun) {
       console.log("dry-run：将恢复下列文件（不写盘）");
       for (const l of r.restored) console.log(`  ${l}`);
@@ -1165,7 +1304,7 @@ async function cmdRestore(pos: string[], flags: Flags): Promise<void> {
 async function cmdRepairUsage(flags: Flags): Promise<void> {
   const apply = isTrue(flags.apply);
   const beforeTs =
-    typeof flags.before === "string" ? (Number(flags.before) || Date.parse(flags.before) || undefined) : undefined;
+    typeof flags.before === "string" ? Number(flags.before) || Date.parse(flags.before) || undefined : undefined;
   const r = repairPollutedUsage({ apply, db: getDb(), beforeTs });
   if (r.scanned === 0) {
     console.log("✓ 未发现被旧解析器放大的用量快照（无需清理）");
@@ -1255,7 +1394,9 @@ async function cmdFree(flags: Flags): Promise<void> {
   const mode = cfg.policy.freeFirstMode ?? "first";
   if (flags.mode === undefined && flags.use === undefined) {
     console.log(`免费模型中转模式: ${mode}`);
-    console.log(`  ${mode === "off" ? "关闭（不替换，质量完全由你决定）" : mode === "fallback" ? "兜底（付费不可用时才用免费模型）" : "优先（先用免费模型承接）"}`);
+    console.log(
+      `  ${mode === "off" ? "关闭（不替换，质量完全由你决定）" : mode === "fallback" ? "兜底（付费不可用时才用免费模型）" : "优先（先用免费模型承接）"}`,
+    );
     console.log(`  候选（按优先级）: ${(cfg.policy.freeFirst ?? []).join(", ") || "（未选）"}`);
     console.log("  用法: opensel free --mode off|first|fallback   opensel free --use id1,id2   opensel free --use off");
     return;
@@ -1278,7 +1419,10 @@ async function cmdFree(flags: Flags): Promise<void> {
       cfg.policy.freeFirst = [];
     } else {
       const catalog = await loadCatalog();
-      const ids = raw.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+      const ids = raw
+        .split(/[,，\s]+/)
+        .map((x) => x.trim())
+        .filter(Boolean);
       const valid: string[] = [];
       for (const id of ids) {
         if (!catalog.models[id]) {
@@ -1337,6 +1481,7 @@ function usage(): void {
   opensel init                             初始化 ~/.openselect
   opensel add --key K [--label L]          添加账号（校验用量并注册到 opencode）
   opensel import                           从 opencode 凭据导入 opencode-go 账号
+  opensel login chatgpt [--manual|--import]  用 ChatGPT 账号登录（Plus/Pro 订阅，走 /v1/responses）
   opensel remove <label|id>                从账号池移除账号
   opensel accounts [--json]                账号列表
   opensel usage [--loop]                   查询官方用量
@@ -1380,6 +1525,9 @@ async function main(): Promise<void> {
       break;
     case "add":
       await cmdAdd(flags);
+      break;
+    case "login":
+      await cmdLogin(pos, flags);
       break;
     case "import":
       await cmdImport();
